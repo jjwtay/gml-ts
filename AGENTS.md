@@ -102,6 +102,14 @@ This project depends on [xmlez](https://github.com/jjwtay/xmlez) (`@xmlez/*`): t
 
 In the review, say which of the two cases it is, what was tested and with what result, and whether we sign off. Do not claim a test that was not run.
 
+**Say who is posting:** Start everything that we post on the xmlez issue board, new issues as well as comments, with this line:
+
+```md
+**Posted on behalf of gml-ts.**
+```
+
+xmlez and the projects that use it all post from the same GitHub account, so nothing else shows who is speaking.
+
 ## Documentation
 
 The documentation site in `docs/` (VitePress) is published to GitHub Pages by `.github/workflows/docs.yml`. Its API reference is generated from the source, so keep the documentation in the code:
