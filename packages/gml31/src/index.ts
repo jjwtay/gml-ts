@@ -1,0 +1,7 @@
+/**
+ * Public API entry point for @gml-ts/gml31. Re-exports only.
+ *
+ * The types are generated from the OGC GML 3.1.1 schema; run `npm run generate`
+ * to rebuild them.
+ */
+export type * from "./generated/gml31.js";

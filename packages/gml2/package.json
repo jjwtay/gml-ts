@@ -1,0 +1,47 @@
+{
+  "name": "@gml-ts/gml2",
+  "version": "0.0.0",
+  "description": "TypeScript types for OGC GML 2.1.2, generated from the schema.",
+  "keywords": [
+    "gml",
+    "types",
+    "typescript"
+  ],
+  "homepage": "https://jjwtay.github.io/gml-ts/packages/gml2",
+  "bugs": "https://github.com/jjwtay/gml-ts/issues",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jjwtay/gml-ts.git",
+    "directory": "packages/gml2"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@gml-ts/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "prepack": "node ../../scripts/source-condition.ts strip",
+    "postpack": "node ../../scripts/source-condition.ts restore"
+  },
+  "dependencies": {
+    "@xmlez/adapter": "^0.12.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
