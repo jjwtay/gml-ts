@@ -46,7 +46,7 @@ each as what is in it:
 | ------------ | ------------------------------------------------------------------------------------ |
 | `"text"`     | `text`, as written. The type of the value is only in the schema.                     |
 | `"geometry"` | `geometry`, typed by the package of the version, such as [`@gml-ts/gml32`](../gml32) |
-| `"features"` | `features`: elements that are not of GML and have a `gml:id` or `fid`                |
+| `"features"` | `features`: elements that are not of GML and have an id, or a geometry in a property |
 | `"xml"`      | `content`: anything else, as XML nodes                                               |
 
 Attributes such as `uom` are in `attributes`.

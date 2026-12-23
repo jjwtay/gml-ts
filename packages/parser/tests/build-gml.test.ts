@@ -42,6 +42,12 @@ describe("buildGml", () => {
     expect(contentOf(buildGml(document, adapter))).toEqual(expected);
   });
 
+  it("keeps bounds that are nil", () => {
+    const xml =
+      '<app:Road xmlns:app="urn:app" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" gml:id="a"><gml:boundedBy xsi:nil="true"/></app:Road>';
+    expect(contentOf(buildGml(parseGml(xml, adapter), adapter))).toEqual(contentOf(xml));
+  });
+
   it("writes the bounds of a WFS 2.0 collection in the namespace of WFS", () => {
     const built = buildGml(parseGml(BOUNDED_WFS_20, adapter), adapter);
     expect(contentOf(built)).toEqual(contentOf(BOUNDED_WFS_20));

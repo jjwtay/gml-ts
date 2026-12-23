@@ -85,6 +85,9 @@ circle. Links to other geometries of the document, such as
 `xlink:href="#surface1"`, are followed. Splines, arcs given by their centre,
 grids and topology have nothing in GeoJSON and are an error.
 
+Geometries that other schemas add, such as `<aixm:ElevatedPoint>`, are not known to
+the parser. They are objects in the properties, with their coordinates as text.
+
 ### Errors
 
 A geometry that cannot be converted throws a `CoordinatesError`. To leave it out

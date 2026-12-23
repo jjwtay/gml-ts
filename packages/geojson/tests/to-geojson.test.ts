@@ -502,6 +502,17 @@ describe("the geometries of toGeoJson", () => {
     expect(() => toGeoJson(road(content.replace("#s", "#t")))).toThrow(/#t/);
   });
 
+  it("follow links to the surfaces of a building, which have no id", () => {
+    const xml = `<bldg:Building xmlns:bldg="urn:bldg" xmlns:gml="${GML}" xmlns:xlink="http://www.w3.org/1999/xlink" gml:id="b">
+      <bldg:lod2Solid><gml:Solid><gml:exterior><gml:Shell><gml:surfaceMember xlink:href="#wall"/></gml:Shell></gml:exterior></gml:Solid></bldg:lod2Solid>
+      <bldg:boundedBy><bldg:WallSurface><bldg:lod2MultiSurface><gml:MultiSurface><gml:surfaceMember>${polygon(SQUARE).replace("<gml:Polygon>", '<gml:Polygon gml:id="wall">')}</gml:surfaceMember></gml:MultiSurface></bldg:lod2MultiSurface></bldg:WallSurface></bldg:boundedBy>
+    </bldg:Building>`;
+    const [building] = toGeoJson(parse(xml)).features;
+    const walls = { type: "MultiPolygon", coordinates: [[COUNTERCLOCKWISE]] };
+    expect(building?.geometry).toEqual(walls);
+    expect(building?.properties["boundedBy"]).toMatchObject({ lod2MultiSurface: walls });
+  });
+
   it("throw for what GeoJSON has nothing for", () => {
     expect(() =>
       geometry(
