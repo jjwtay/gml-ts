@@ -1,0 +1,337 @@
+/** Reads the features of a document, and gives its geometries to the generated parsers. */
+import { getChildren, isXmlText, XmlDataError } from "@xmlez/adapter";
+import type { XmlDocument, XmlReadOptions } from "@xmlez/adapter";
+
+import type {
+  GmlBoundedBy,
+  GmlContent,
+  GmlDocumentContent,
+  GmlFeature,
+  GmlFeatureCollection,
+  GmlGeometry,
+  GmlProperty,
+  GmlReadReport,
+  GmlVersion,
+  ParseGmlVersionOptions,
+} from "../../types.js";
+import {
+  GML_NAMESPACE,
+  GML32_NAMESPACE,
+  isWfs,
+  XLINK_NAMESPACE,
+  XSI_NAMESPACE,
+} from "../namespaces.js";
+import { defaultReadOptions, xmlReadOptions } from "../read-options.js";
+import { type Codec, geometryCodec, type VersionSupport } from "../support.js";
+import {
+  type Aliases,
+  attributesOf,
+  type Located,
+  locateChildren,
+  locateRoot,
+  textOf,
+} from "./element.js";
+import { standalone, withScope } from "./raw.js";
+import type { Scope } from "./scope.js";
+
+interface Context<V extends GmlVersion> {
+  readonly support: VersionSupport<V>;
+  readonly aliases: Aliases;
+  readonly options: XmlReadOptions;
+  readonly onReport: (report: GmlReadReport) => void;
+  /** Collects the prefixes of the names that were read. */
+  readonly prefixes: Map<string, string>;
+}
+
+/** The scope of a document that declares nothing. */
+export function baseScope(options: ParseGmlVersionOptions, gml: string): Scope {
+  const { undeclaredPrefixes } = options.read ?? defaultReadOptions;
+  return new Map(
+    undeclaredPrefixes === "wellKnown"
+      ? [
+          ["gml", gml],
+          ["xlink", XLINK_NAMESPACE],
+          ["xsi", XSI_NAMESPACE],
+        ]
+      : [],
+  );
+}
+
+/** Members of application schemas that take the place of `gml:featureMember`. */
+const OTHER_MEMBERS = new Set(["cityObjectMember", "featureMember", "hasMember", "member"]);
+
+const isBlank = (text: string): boolean => text.trim() === "";
+
+function elementName({ name, namespace }: Located): string {
+  return namespace === "" ? name : `{${namespace}}${name}`;
+}
+
+/** The name of an element as a part of the result, without its prefix. */
+function named<V extends GmlVersion>(located: Located, context: Context<V>) {
+  const { name, namespace, prefix } = located;
+  const known = [context.support.namespace, XLINK_NAMESPACE, XSI_NAMESPACE, ""];
+  if (prefix !== "" && !known.includes(namespace) && !context.prefixes.has(prefix)) {
+    context.prefixes.set(prefix, namespace);
+  }
+  return { name, namespace };
+}
+
+/** `attributes`, unless there are none. */
+function others(attributes: Readonly<Record<string, string>>) {
+  return Object.keys(attributes).length === 0 ? {} : { attributes };
+}
+
+/** Takes the id out of the attributes of a feature. */
+function identified<V extends GmlVersion>(located: Located, { aliases, support }: Context<V>) {
+  const attributes = attributesOf(located, aliases);
+  const key = [`{${support.namespace}}id`, "fid"].find((name) => Object.hasOwn(attributes, name));
+  const id = key === undefined ? undefined : attributes[key];
+  if (key !== undefined) {
+    delete attributes[key];
+  }
+  return { ...(id === undefined ? {} : { id }), ...others(attributes) };
+}
+
+/** Has a generated parser read an element. Its paths are made those of the whole document. */
+function readWith<T, V extends GmlVersion>(
+  codec: Codec<T>,
+  { element, scope, path }: Located,
+  { aliases, options, onReport }: Context<V>,
+): T {
+  const whole = (inner: string): string => path + inner.replace(/^\/[^/]*/, "");
+  const document: XmlDocument = [withScope(element, scope)];
+  try {
+    return codec.parse(
+      "",
+      { parse: () => document, serialize: () => "" },
+      {
+        ...options,
+        namespaceAliases: aliases,
+        onReport: (report) => onReport({ ...report, path: whole(report.path) }),
+      },
+    );
+  } catch (error) {
+    if (error instanceof XmlDataError) {
+      throw new XmlDataError(whole(error.path), error.reason, { cause: error });
+    }
+    throw error;
+  }
+}
+
+/** What `read` gives, or `undefined` after a report when it cannot be read and errors are reported. */
+function unlessInvalid<T, V extends GmlVersion>(
+  located: Located,
+  { options, onReport }: Context<V>,
+  read: () => T,
+): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if (options.errors !== "report" || !(error instanceof XmlDataError)) {
+      throw error;
+    }
+    onReport({
+      reason: "invalid",
+      path: error.path,
+      name: elementName(located),
+      message: error.reason,
+      error,
+    });
+    return undefined;
+  }
+}
+
+function geometryIn<V extends GmlVersion>(
+  located: Located,
+  { support }: Context<V>,
+): Codec<GmlGeometry<V>> | undefined {
+  return located.namespace === support.namespace ? geometryCodec(support, located.name) : undefined;
+}
+
+/** Whether an element in a property is a feature: one that is not of GML and has an id. */
+function isFeature<V extends GmlVersion>(located: Located, context: Context<V>): boolean {
+  return (
+    located.namespace !== GML_NAMESPACE &&
+    located.namespace !== GML32_NAMESPACE &&
+    identified(located, context).id !== undefined
+  );
+}
+
+function readProperty<V extends GmlVersion>(located: Located, context: Context<V>): GmlProperty<V> {
+  const { element, scope } = located;
+  const base = {
+    ...named(located, context),
+    ...others(attributesOf(located, context.aliases)),
+  };
+  const children = locateChildren(located, context.aliases);
+  const text = textOf(element);
+  const [first] = children;
+  if (first === undefined) {
+    return { kind: "text", ...base, text };
+  }
+  if (isBlank(text)) {
+    const codec = children.length === 1 ? geometryIn(first, context) : undefined;
+    if (codec !== undefined) {
+      const geometry = unlessInvalid(first, context, () => readWith(codec, first, context));
+      if (geometry !== undefined) {
+        return { kind: "geometry", ...base, geometry };
+      }
+    } else if (children.every((child) => isFeature(child, context))) {
+      return {
+        kind: "features",
+        ...base,
+        features: children.map((child) => readFeature(child, context)),
+      };
+    }
+  }
+  const content = getChildren(element).filter(
+    (node) => !isXmlText(node) || !isBlank(node["#text"]) || !isBlank(text),
+  );
+  return {
+    kind: "xml",
+    ...base,
+    content: content.map((node) => (isXmlText(node) ? node : standalone(node, scope))),
+  };
+}
+
+/** Reads the children of a feature or collection: its bounds and its properties. */
+function readProperties<V extends GmlVersion>(
+  parent: Located,
+  children: readonly Located[],
+  context: Context<V>,
+): { readonly boundedBy?: GmlBoundedBy<V>; readonly properties: readonly GmlProperty<V>[] } {
+  const { support, onReport } = context;
+  if (!isBlank(textOf(parent.element))) {
+    onReport({ reason: "unknownText", path: parent.path, message: "unknown text" });
+  }
+  let boundedBy: GmlBoundedBy<V> | undefined;
+  const properties: GmlProperty<V>[] = [];
+  for (const child of children) {
+    const isBounds = child.name === "boundedBy" && child.namespace === support.namespace;
+    if (isBounds && boundedBy === undefined) {
+      boundedBy = unlessInvalid(child, context, () => readWith(support.boundedBy, child, context));
+      if (boundedBy !== undefined) {
+        continue;
+      }
+    }
+    properties.push(readProperty(child, context));
+  }
+  return { ...(boundedBy === undefined ? {} : { boundedBy }), properties };
+}
+
+function readFeature<V extends GmlVersion>(located: Located, context: Context<V>): GmlFeature<V> {
+  return {
+    kind: "Feature",
+    ...named(located, context),
+    ...identified(located, context),
+    ...readProperties(located, locateChildren(located, context.aliases), context),
+  };
+}
+
+/** Whether `child` is an element that has members of its collection in it. */
+function isMember<V extends GmlVersion>(child: Located, context: Context<V>): boolean {
+  const { name, namespace } = child;
+  if (namespace === context.support.namespace) {
+    return name === "featureMember" || name === "featureMembers";
+  }
+  if (isWfs(namespace)) {
+    return name === "member";
+  }
+  const inside = locateChildren(child, context.aliases);
+  return (
+    OTHER_MEMBERS.has(name) &&
+    inside.length > 0 &&
+    inside.every((element) => isFeature(element, context))
+  );
+}
+
+type Member<V extends GmlVersion> = GmlFeatureCollection<V>["members"][number];
+
+function readMembers<V extends GmlVersion>(wrapper: Located, context: Context<V>): Member<V>[] {
+  const inside = locateChildren(wrapper, context.aliases);
+  const attributes = attributesOf(wrapper, context.aliases);
+  const hrefKey = `{${XLINK_NAMESPACE}}href`;
+  const href = attributes[hrefKey];
+  const isReference = inside.length === 0 && href !== undefined;
+  for (const name of Object.keys(attributes)) {
+    // The type of a link is always the same.
+    const isKept = (isReference && name === hrefKey) || name === `{${XLINK_NAMESPACE}}type`;
+    if (!isKept) {
+      const path = `${wrapper.path}/@${name.replace(/^\{.*\}/, "")}`;
+      context.onReport({ reason: "unknownAttribute", path, name, message: "unknown attribute" });
+    }
+  }
+  if (!isBlank(textOf(wrapper.element))) {
+    context.onReport({ reason: "unknownText", path: wrapper.path, message: "unknown text" });
+  }
+  return isReference
+    ? [{ kind: "FeatureReference", href }]
+    : inside.map((element) => readObject(element, context));
+}
+
+/** Reads an element that is a feature, or a collection of them. */
+function readObject<V extends GmlVersion>(
+  located: Located,
+  context: Context<V>,
+): GmlFeature<V> | GmlFeatureCollection<V> {
+  const children = locateChildren(located, context.aliases);
+  const wrappers = children.filter((child) => isMember(child, context));
+  const [wrapper] = wrappers;
+  if (wrapper === undefined && !located.name.endsWith("FeatureCollection")) {
+    return readFeature(located, context);
+  }
+  const rest = children.filter((child) => !wrappers.includes(child));
+  const { properties, ...bounds } = readProperties(located, rest, context);
+  return {
+    kind: "FeatureCollection",
+    ...named(located, context),
+    ...identified(located, context),
+    ...bounds,
+    ...(properties.length === 0 ? {} : { properties }),
+    ...(wrapper === undefined ? {} : { memberElement: named(wrapper, context) }),
+    members: wrappers.flatMap((element) => readMembers(element, context)),
+  };
+}
+
+function readContent<V extends GmlVersion>(root: Located, context: Context<V>): GmlContent<V> {
+  const codec = geometryIn(root, context);
+  return codec === undefined
+    ? readObject(root, context)
+    : { kind: "Geometry", geometry: readWith(codec, root, context) };
+}
+
+/**
+ * Reads a document as the version of `support`. With `force` the namespaces of
+ * the other versions are read as that of this one.
+ */
+export function readXml<V extends GmlVersion>(
+  document: XmlDocument,
+  support: VersionSupport<V>,
+  options: ParseGmlVersionOptions = {},
+  force = false,
+): GmlDocumentContent<V> {
+  if (options.errors === "report" && options.onReport === undefined) {
+    throw new TypeError('errors: "report" needs the option onReport');
+  }
+  const read = options.read ?? defaultReadOptions;
+  const other = support.namespace === GML_NAMESPACE ? GML32_NAMESPACE : GML_NAMESPACE;
+  const aliases = Object.fromEntries(
+    Object.entries({
+      ...read.namespaceAliases,
+      ...(force ? { [other]: support.namespace } : {}),
+    }).map(([from, to]) => [from, force && to === other ? support.namespace : to]),
+  );
+  const context: Context<V> = {
+    support,
+    aliases,
+    options: xmlReadOptions(options),
+    onReport: options.onReport ?? (() => {}),
+    prefixes: new Map(),
+  };
+  const root = locateRoot(document[0], baseScope(options, support.namespace), aliases);
+  const content = readContent(root, context);
+  return {
+    content,
+    ...(context.prefixes.size === 0 ? {} : { namespaces: Object.fromEntries(context.prefixes) }),
+  };
+}

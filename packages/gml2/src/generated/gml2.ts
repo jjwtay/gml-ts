@@ -911,7 +911,7 @@ export interface AbstractGeometryCollectionBaseType {
   /** @xmlAttribute */
   readonly gid?: string;
   /** @xmlAttribute */
-  readonly srsName: string;
+  readonly srsName?: string;
 }
 
 /**
@@ -1243,7 +1243,7 @@ export interface MultiPointType {
   /** @xmlAttribute */
   readonly gid?: string;
   /** @xmlAttribute */
-  readonly srsName: string;
+  readonly srsName?: string;
   /** @minItems 1 */
   readonly pointMember: readonly PointMemberType[];
 }
@@ -1258,7 +1258,7 @@ export interface MultiLineStringType {
   /** @xmlAttribute */
   readonly gid?: string;
   /** @xmlAttribute */
-  readonly srsName: string;
+  readonly srsName?: string;
   /** @minItems 1 */
   readonly lineStringMember: readonly LineStringMemberType[];
 }
@@ -1273,7 +1273,7 @@ export interface MultiPolygonType {
   /** @xmlAttribute */
   readonly gid?: string;
   /** @xmlAttribute */
-  readonly srsName: string;
+  readonly srsName?: string;
   /** @minItems 1 */
   readonly polygonMember: readonly PolygonMemberType[];
 }

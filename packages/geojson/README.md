@@ -1,6 +1,114 @@
 # @gml-ts/geojson
 
-Will convert documents of [`@gml-ts/parser`](../parser) to GeoJSON and back.
+Converts GML to GeoJSON and GeoJSON to GML, for GML 2.1.2, 3.1.1 and 3.2.1.
 
-The conversion is not implemented yet: the package only re-exports the type
-`GmlVersion`, and is private so that it is not published.
+```sh
+npm install @gml-ts/geojson @gml-ts/parser @xmlez/adapter-fast-xml-parser
+```
+
+`@gml-ts/parser` is a peer dependency: it reads the GML, and this package
+converts what it gives.
+
+```ts
+import { fromGeoJson, toGeoJson } from "@gml-ts/geojson";
+import { buildGml, parseGml } from "@gml-ts/parser";
+import { fastXmlParserAdapter } from "@xmlez/adapter-fast-xml-parser";
+
+const geojson = toGeoJson(parseGml(xml, fastXmlParserAdapter));
+
+const again = buildGml(fromGeoJson(geojson), fastXmlParserAdapter); // GML 3.2
+```
+
+## GML to GeoJSON
+
+### Coordinates
+
+GeoJSON has the longitude first, in WGS 84. GML can have any reference system.
+
+- **The order** goes by how the `srsName` is written.
+  `urn:ogc:def:crs:EPSG::4326` has the latitude first and is turned around, and
+  `EPSG:4326` has the longitude first. Some programs get this wrong: set
+  `axisOrder` to `"xy"` or `"yx"` for their files.
+- **A geometry without a `srsName`** has that of the `boundedBy` of its feature or
+  collection, or of the option `srsName`.
+- **Other reference systems** need a function, since this package has no library
+  for them. It gets the easting first:
+
+```ts
+import proj4 from "proj4";
+
+proj4.defs("EPSG:25832", "+proj=utm +zone=32 +ellps=GRS80 +units=m +no_defs");
+
+toGeoJson(document, {
+  reproject: (position) => proj4("EPSG:25832", "WGS84", [...position]),
+});
+```
+
+Without it such a geometry is an error, and not a point in the wrong place. With
+`reproject: false` the coordinates stay as they are.
+
+### Properties
+
+```ts
+toGeoJson(document).features[0].properties;
+// { "@type": "Road", name: "Main Street", lanes: "2" }
+```
+
+- **Values are text**, since their types are only in the schema of the features.
+  `values: "detect"` makes numbers and booleans of what looks like them, and a
+  function as `values` decides for itself. It also gets the attributes, such as
+  `uom`, which are left out otherwise.
+- **`@type`** has the name of the feature element. `typeName` renames it, or leaves
+  it out with `false`.
+- **A property that repeats** is a list, one with `xsi:nil` is `null`, and one with
+  elements or another feature in it is an object.
+- **The geometry** is the first of the feature. `geometry: "centre"` takes the
+  property with that name. The others stay in the properties, as GeoJSON.
+
+### Geometries
+
+| GML                                                  | GeoJSON                     |
+| ---------------------------------------------------- | --------------------------- |
+| `Point`, `MultiPoint`                                | the same                    |
+| `LineString`, `Curve`, `CompositeCurve`, `Ring`      | `LineString`                |
+| `MultiCurve`, `MultiLineString`                      | `MultiLineString`           |
+| `Polygon`, `Surface`, `Tin`, `PolyhedralSurface`     | `Polygon` or `MultiPolygon` |
+| `MultiSurface`, `CompositeSurface`, `Solid`, `Shell` | `MultiPolygon`              |
+| `MultiGeometry`                                      | `GeometryCollection`        |
+
+Arcs and circles through three points become lines, `arcSegments` for a whole
+circle. Links to other geometries of the document, such as
+`xlink:href="#surface1"`, are followed. Splines, arcs given by their centre,
+grids and topology have nothing in GeoJSON and are an error.
+
+### Errors
+
+A geometry that cannot be converted throws a `CoordinatesError`. To leave it out
+and go on:
+
+```ts
+toGeoJson(document, {
+  errors: "report",
+  onReport: ({ feature, error }) => console.warn(feature?.id, error.message),
+});
+```
+
+## GeoJSON to GML
+
+```ts
+const document = fromGeoJson(geojson, {
+  version: "3.1", // "2", "3.1" or "3.2", the default
+  name: "Road", // where a feature has no "@type"
+  namespace: "http://example.com/app",
+  prefix: "app",
+});
+```
+
+- The coordinates are written as `urn:ogc:def:crs:EPSG::4326`, latitude first, or
+  as `EPSG:4326` in GML 2. `srsName` changes that, with `reproject` for a system
+  with other coordinates.
+- GML 3.2 needs an id for every object. Features keep theirs where it is valid in
+  XML; `7` becomes `_7`.
+- Characters that a name in XML cannot have become `_`.
+- Numbers and booleans are written as text, so `toGeoJson` gives text back.
+- No schema is written for the features.

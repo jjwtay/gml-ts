@@ -1,0 +1,109 @@
+/** The positions that a geometry has, and their conversion to those of GeoJSON. */
+import {
+  CoordinatesError,
+  parseCoordinates,
+  parsePosList,
+  parseSrsName,
+  type Position,
+} from "@gml-ts/parser";
+import type { Position as GeoJsonPosition } from "geojson";
+
+import type { ToGeoJsonOptions } from "../../types.js";
+import { dimensionOf, isLikeWgs84 } from "../reference-systems.js";
+import { heldBy, listOf, type Shape } from "./shape.js";
+
+/** What a geometry has from those it is in. */
+export interface Inherited {
+  readonly srsName: string | undefined;
+  readonly dimension: number | undefined;
+}
+
+/** `inherited`, with what `shape` says itself. */
+export function inherit(shape: Shape, inherited: Inherited): Inherited {
+  return {
+    srsName: shape.srsName ?? inherited.srsName,
+    dimension: shape.srsDimension ?? inherited.dimension,
+  };
+}
+
+/** Converts positions of one reference system to GeoJSON. */
+export type Project = (position: Position, srsName: string | undefined) => GeoJsonPosition;
+
+function numbersOf({ value }: Shape): readonly number[] {
+  if (value === undefined || typeof value === "string") {
+    throw new CoordinatesError("expected a list of numbers");
+  }
+  return value;
+}
+
+function ofPosList(list: Shape, inherited: Inherited): Position[] {
+  const numbers = numbersOf(list);
+  const { srsName, dimension = dimensionOf(srsName) } = inherit(list, inherited);
+  const isOfThree = numbers.length % 2 !== 0 && numbers.length % 3 === 0;
+  return parsePosList(numbers, dimension ?? (isOfThree ? 3 : 2));
+}
+
+function ofCoord({ X, Y, Z }: Shape): Position {
+  return [X, Y, Z].filter((value) => value !== undefined);
+}
+
+/** A `<pos>`, a `<coord>`, or a property with a point. */
+function ofItem(item: Shape, inherited: Inherited, follow: (holder: Shape) => readonly Shape[]) {
+  if (item.kind === "coord") {
+    return [ofCoord(item)];
+  }
+  return item.value === undefined
+    ? follow(item).flatMap((point) => positionsOf(point, inherited, follow))
+    : [numbersOf(item)];
+}
+
+/** Every position directly in `shape`, as the document has them. */
+export function positionsOf(
+  shape: Shape,
+  inherited: Inherited,
+  follow: (holder: Shape) => readonly Shape[] = heldBy,
+): Position[] {
+  const { posList, items = [], pos, coordinates, coord } = shape;
+  const inside = inherit(shape, inherited);
+  const positions = [
+    ...items.flatMap((item) => ofItem(item, inside, follow)),
+    ...listOf(pos).map(numbersOf),
+    ...(posList === undefined ? [] : ofPosList(posList, inside)),
+    ...(typeof coordinates?.value === "string"
+      ? parseCoordinates({ ...coordinates, value: coordinates.value })
+      : []),
+    ...listOf(coord).map(ofCoord),
+  ];
+  for (const position of positions) {
+    if (position.length < 2 || !position.every(Number.isFinite)) {
+      throw new CoordinatesError(
+        `expected a position of two or more numbers, got [${position.join(", ")}]`,
+      );
+    }
+  }
+  return positions;
+}
+
+/** The largest latitude. Programs round one at the pole to a little more. */
+const MAX_LATITUDE = 90.01;
+
+/** The conversion of positions that the options ask for. */
+export function projection({ axisOrder = "auto", reproject }: ToGeoJsonOptions): Project {
+  return (position, srsName) => {
+    const known = srsName === undefined ? undefined : parseSrsName(srsName)?.axisOrder;
+    const order = axisOrder === "auto" ? (known ?? "xy") : axisOrder;
+    const [first = 0, second = 0, ...rest] = position;
+    const xy = order === "yx" ? [second, first, ...rest] : [first, second, ...rest];
+    if (reproject === undefined && srsName !== undefined && !isLikeWgs84(srsName)) {
+      throw new CoordinatesError(
+        `"${srsName}" does not have the coordinates of GeoJSON: give the option reproject`,
+      );
+    }
+    const [x = Number.NaN, y = Number.NaN, z] = reproject ? reproject(xy, srsName) : xy;
+    const isOutside = reproject === undefined && (Math.abs(x) > 360 || Math.abs(y) > MAX_LATITUDE);
+    if (isOutside || !Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new CoordinatesError(`[${x}, ${y}] is not a longitude and a latitude`);
+    }
+    return z === undefined || !Number.isFinite(z) ? [x, y] : [x, y, z];
+  };
+}

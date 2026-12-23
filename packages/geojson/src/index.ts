@@ -1,6 +1,13 @@
 /**
  * Public API entry point for @gml-ts/geojson. Re-exports only.
- *
- * The conversion is not implemented yet, and the package is private until it is.
  */
-export type { GmlVersion } from "@gml-ts/parser";
+export { fromGeoJson } from "./internal/from-geojson.js";
+export { toGeoJson } from "./internal/to-geojson.js";
+export type {
+  FromGeoJsonOptions,
+  GeoJsonInput,
+  GmlProperties,
+  ToGeoJsonOptions,
+  ToGeoJsonReport,
+  ValueFunction,
+} from "./types.js";

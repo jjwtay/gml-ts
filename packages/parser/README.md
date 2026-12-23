@@ -1,25 +1,72 @@
 # @gml-ts/parser
 
-Parses and builds GML 2.1.2, 3.1.1 and 3.2.1 as typed objects.
+Parses and builds GML 2.1.2, 3.1.1 and 3.2.1: features of any application
+schema, with typed geometries.
 
 ```sh
 npm install @gml-ts/parser @xmlez/adapter-fast-xml-parser
 ```
 
 ```ts
+import { buildGml, featuresOf, parseGml } from "@gml-ts/parser";
 import { fastXmlParserAdapter } from "@xmlez/adapter-fast-xml-parser";
-import { buildPoint, parsePoint } from "@gml-ts/parser/gml32";
 
-const point = parsePoint(xml, fastXmlParserAdapter);
-point.pos?.value; // [52.5, 13.4], in the order of the document
+const document = parseGml(xml, fastXmlParserAdapter);
+document.version; // "2", "3.1" or "3.2"
 
-const again = buildPoint(point, fastXmlParserAdapter);
+for (const { feature } of featuresOf(document)) {
+  feature.name; // "Road"
+  feature.id; // "r1"
+  feature.properties; // [{ kind: "text", name: "lanes", text: "2", ... }, ...]
+}
+
+const again = buildGml(document, fastXmlParserAdapter);
 ```
 
-## Entry points
+To get GeoJSON, give the document to [`@gml-ts/geojson`](../geojson).
 
-Each version has its own, with a `parseX` and a `buildX` function for every
-global element `X` of that version:
+In a web page use `domParserAdapter` of `@xmlez/adapter-domparser`, which uses
+the XML parser of the browser.
+
+## The document
+
+`document.content` is what the root element is. Compare `kind`:
+
+| `kind`                | What it is                                                                          |
+| --------------------- | ----------------------------------------------------------------------------------- |
+| `"FeatureCollection"` | An element with members, such as `<wfs:FeatureCollection>` or a CityGML `CityModel` |
+| `"Feature"`           | Any other element                                                                   |
+| `"Geometry"`          | A geometry, such as the `<gml:Point>` that a database gives                         |
+
+GML does not define features: each dataset has a schema of its own. The parser
+does not read that schema. It keeps the properties of a feature in their order,
+each as what is in it:
+
+| `kind`       | What it has                                                                          |
+| ------------ | ------------------------------------------------------------------------------------ |
+| `"text"`     | `text`, as written. The type of the value is only in the schema.                     |
+| `"geometry"` | `geometry`, typed by the package of the version, such as [`@gml-ts/gml32`](../gml32) |
+| `"features"` | `features`: elements that are not of GML and have a `gml:id` or `fid`                |
+| `"xml"`      | `content`: anything else, as XML nodes                                               |
+
+Attributes such as `uom` are in `attributes`.
+
+```ts
+for (const property of feature.properties) {
+  if (property.kind === "geometry" && property.geometry.kind === "Point") {
+    property.geometry.pos?.value; // [52.5, 13.4], in the order of the document
+  }
+}
+```
+
+## Versions
+
+`parseGml` reads a document as the version that `detectGmlVersion` gives; the
+option `version` sets it. See
+[GML versions](https://jjwtay.github.io/gml-ts/guide/versions) for the rule.
+
+When the version is known, the entry point of that version leaves the code for
+the others out of a bundle:
 
 | Entry point            | Version   | Types                       |
 | ---------------------- | --------- | --------------------------- |
@@ -27,14 +74,53 @@ global element `X` of that version:
 | `@gml-ts/parser/gml31` | GML 3.1.1 | [`@gml-ts/gml31`](../gml31) |
 | `@gml-ts/parser/gml32` | GML 3.2.1 | [`@gml-ts/gml32`](../gml32) |
 
-The parsers of GML 3 are large. Import the functions you use by name, so that a
-bundler can leave out the rest. The main entry point has only the type
-`GmlVersion` so far.
+Each has `parseGml` and `buildGml` for its version, and a `parseX` and `buildX`
+for every global element `X` of GML, such as `parsePoint` or
+`parseDictionary`.
 
-## Not there yet
+## Files that are not valid GML
 
-- **Features of an application schema are not read yet.** An element that GML
-  does not define, such as `<app:Road>` in a `<gml:featureMember>`, is left out
-  of the result without an error. Pass `onReport` in the options of a parse
-  function to be told of each one.
-- The version of a document is not detected: choose the entry point.
+By default small differences are forgiven: an undeclared `gml` prefix, `TRUE` for
+a boolean, a number without a value. Pass `{ read: strictReadOptions }` to turn
+that off, or change one of the `defaultReadOptions`.
+
+A geometry that cannot be read throws an `XmlDataError` with its path. To read the
+rest of the document all the same:
+
+```ts
+const document = parseGml(xml, fastXmlParserAdapter, {
+  errors: "report",
+  onReport: ({ path, message }) => console.warn(`${path}: ${message}`),
+});
+```
+
+`onReport` also works without `errors`. It is told of everything in the document
+that is not in the result.
+
+## Coordinates
+
+The numbers stay as they are in the document. `parseCoordinates` reads the text of
+a `<gml:coordinates>`, `parsePosList` groups the numbers of a `<gml:posList>`,
+and `parseSrsName` tells which coordinate is first.
+
+## Round trips
+
+`buildGml(parseGml(xml))` has the same elements, attributes and text, with these
+differences:
+
+- White space, comments and prefixes are not kept. `document.namespaces` has the
+  prefixes of the features.
+- The `fid` of a feature is written as `gml:id` in GML 3.
+- What `onReport` was told of is not there.
+- An `xsi:schemaLocation` on a document that is one geometry is not kept.
+- References in a collection with `<gml:featureMembers>` come first.
+
+## What is not read
+
+- Geometries that other schemas add, such as `<aixm:ElevatedPoint>`. They are kept
+  as features or XML.
+- Collections whose members are in an element of another name than
+  `featureMember`, `featureMembers`, `member`, `cityObjectMember` or
+  `hasMember`. The whole element is kept as a property.
+- What `xlink:href` links to. A member that is only a link is a
+  `"FeatureReference"`.

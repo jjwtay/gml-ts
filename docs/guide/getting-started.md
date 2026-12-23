@@ -3,24 +3,26 @@
 Nothing is published to npm yet. Once it is:
 
 ```sh
-npm install @gml-ts/parser @xmlez/adapter-fast-xml-parser
+npm install @gml-ts/parser @gml-ts/geojson @xmlez/adapter-fast-xml-parser
 ```
-
-Import from the entry point of the version you read:
 
 ```ts
+import { toGeoJson } from "@gml-ts/geojson";
+import { buildGml, featuresOf, parseGml } from "@gml-ts/parser";
 import { fastXmlParserAdapter } from "@xmlez/adapter-fast-xml-parser";
-import { buildPoint, parsePoint } from "@gml-ts/parser/gml32";
 
-const point = parsePoint(xml, fastXmlParserAdapter);
-point.pos?.value; // [52.5, 13.4], in the order of the document
+const document = parseGml(xml, fastXmlParserAdapter); // GML 2, 3.1 or 3.2
+for (const { feature } of featuresOf(document)) {
+  console.log(feature.name, feature.id, feature.properties);
+}
 
-const again = buildPoint(point, fastXmlParserAdapter);
+const geojson = toGeoJson(document); // for web maps
+const again = buildGml(document, fastXmlParserAdapter);
 ```
 
-**Features of an application schema are not read yet.** An element that GML
-does not define, such as `<app:Road>` in a `<gml:featureMember>`, is left out
-of the result without an error. Pass `onReport` in the options of a parse
-function to be told of each one.
-
-See [GML versions](/guide/versions) to choose the entry point.
+- The features are those of the document, whatever its schema. See
+  [the document](/packages/parser#the-document) for what a property can be.
+- GeoJSON needs longitudes and latitudes. For files in another reference system
+  see [coordinates](/packages/geojson#coordinates).
+- For a file that does not parse see
+  [files that are not valid GML](/packages/parser#files-that-are-not-valid-gml).

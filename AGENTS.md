@@ -7,15 +7,15 @@ This repository houses the `@gml-ts` packages: TypeScript types generated from t
 - **`@gml-ts/gml2`** (`packages/gml2`): types for OGC GML 2.1.2. Types only.
 - **`@gml-ts/gml31`** (`packages/gml31`): types for OGC GML 3.1.1. Types only.
 - **`@gml-ts/gml32`** (`packages/gml32`): types for OGC GML 3.2.1 (ISO 19136), with the ISO 19139 metadata it imports. Types only.
-- **`@gml-ts/parser`** (`packages/parser`): parses and builds GML. Its entry points `@gml-ts/parser/gml2`, `/gml31` and `/gml32` handle one version each. Version detection and the reading of application-schema features are planned and belong in this package.
-- **`@gml-ts/geojson`** (`packages/geojson`): will convert documents of `@gml-ts/parser`, which is a peer dependency, to GeoJSON and back. The conversion is not implemented yet and the package is `private`. When it is, remove `private` and add it to `docs/scripts/api/packages.ts`, `docs/packages/` and `.changeset/`.
+- **`@gml-ts/parser`** (`packages/parser`): parses and builds GML, choosing the version from the document. It reads features of any application schema by hand (`src/internal/read`, `src/internal/write`) and gives the geometries in them to the generated parsers. Its entry points `@gml-ts/parser/gml2`, `/gml31` and `/gml32` handle one version each.
+- **`@gml-ts/geojson`** (`packages/geojson`): converts documents of `@gml-ts/parser`, which is a peer dependency, to GeoJSON and back.
 
 ## GML Is Not KML
 
 The design follows [kml-ts](https://github.com/jjwtay/kml-ts). Keep these differences in mind:
 
 - **No Fixed Root Element:** Any global element can be the root, and real files often start with `wfs:FeatureCollection` or an element of their own schema. Do not assume a `<gml>` root.
-- **Application Schemas:** Feature types such as `<app:Road>` are defined by each dataset, not by GML. The generated parsers do not know them and leave them out: `<gml:featureMember><app:Road/></gml:featureMember>` is read as `{}`. Code that reads features must never lose them silently.
+- **Application Schemas:** Feature types such as `<app:Road>` are defined by each dataset, not by GML. The generated parsers do not know them and would leave them out, so features are read by hand. Code that reads features must never lose content silently: keep it, or tell `onReport`.
 - **Namespaces and Versions:** GML 3.2 has the namespace `http://www.opengis.net/gml/3.2`. GML 2 and 3.1 share `http://www.opengis.net/gml`, so the namespace alone does not tell them apart.
 - **Axis Order:** The order of coordinates depends on the coordinate reference system and on how `srsName` is written (`EPSG:4326` or `urn:ogc:def:crs:EPSG::4326`). The parser keeps coordinates as written; only conversions such as GeoJSON change the order, and they document how.
 - **Size:** The generated parsers of GML 3 are megabytes of source. Keep every module free of side effects so that bundlers can drop what is not used, and never import more than one version's parser into a version-specific entry point.
@@ -36,7 +36,7 @@ The design follows [kml-ts](https://github.com/jjwtay/kml-ts). Keep these differ
 │   ├── gml2/                 # Types: GML 2.1.2
 │   ├── gml31/                # Types: GML 3.1.1
 │   ├── gml32/                # Types: GML 3.2.1
-│   ├── geojson/              # GML to GeoJSON and back (not implemented yet)
+│   ├── geojson/              # GML to GeoJSON and back
 │   └── parser/               # Parser and builder for all versions
 │       ├── src/
 │       │   ├── index.ts      # Public API entry point (re-exports only)
