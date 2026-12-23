@@ -4,7 +4,7 @@ Typed GML for TypeScript: types generated from the GML schemas, a parser and
 builder for features of any application schema, and GeoJSON both ways. A sibling
 of [kml-ts](https://github.com/jjwtay/kml-ts).
 
-Early work: nothing is published yet.
+Early work: the API can still change before version 1.0.
 
 ## Packages
 
