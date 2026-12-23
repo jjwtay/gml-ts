@@ -60,7 +60,7 @@ All `@gml-ts/*` packages share one version, managed with
 ```sh
 npm run changeset   # describe a change that should be released; commit the file
 npm run version     # apply pending changesets: versions, changelogs, lockfile
-npm run release     # npm run check, then publish what is not on npm yet
+npm run release     # clean, npm run check, then publish what is not on npm yet
 ```
 
 Packages are published with only `dist`. In this repository each package's
@@ -71,7 +71,8 @@ puts it back afterwards (`postpack`).
 
 ## Test fixtures
 
-`packages/parser/tests/fixtures/openlayers/` holds unmodified files of
-OpenLayers, with its licence. Each is read and written again, and has to contain
-the same elements, attributes and text. Add files of others only when their
+`packages/parser/tests/fixtures/` holds unmodified files of other projects:
+OpenLayers, GDAL, CityGML and AIXM. Each folder has the licence of its files, and a
+`README.md` that says where they are from. Each file is read and written again, and
+has to contain the same elements, attributes and text. Add files only when their
 licence allows redistribution.
