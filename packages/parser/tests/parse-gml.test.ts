@@ -24,6 +24,12 @@ function reported(xml: string, errors: "throw" | "report" = "report") {
 const road = (content: string, attributes = "") =>
   `<app:Road xmlns:app="${APP}" xmlns:gml="${GML32}" ${attributes}>${content}</app:Road>`;
 
+/** What a road has when `content` is in a property of it. */
+const inside = (content: string) => {
+  const { content: read } = parseGml(road(`<app:part>${content}</app:part>`), adapter);
+  return read.kind === "Feature" ? read.properties[0] : undefined;
+};
+
 describe("parseGml", () => {
   it("reads the features of an application schema", () => {
     const { version, content } = parseGml(ROADS_32, adapter);
@@ -113,6 +119,24 @@ describe("parseGml", () => {
       kind: "FeatureCollection",
       name: "CityModel",
       members: [{ name: "Building", id: "b" }],
+    });
+  });
+
+  it("reads an element with a geometry in it as a feature, also without an id", () => {
+    const wall =
+      "<app:Wall><app:shape><gml:Point><gml:pos>1 2</gml:pos></gml:Point></app:shape></app:Wall>";
+    expect(inside(wall)).toMatchObject({
+      kind: "features",
+      features: [{ name: "Wall", properties: [{ kind: "geometry", geometry: { kind: "Point" } }] }],
+    });
+    expect(inside(`<app:Room><app:side>${wall}</app:side></app:Room>`)).toMatchObject({
+      kind: "features",
+      features: [
+        { name: "Room", properties: [{ kind: "features", features: [{ name: "Wall" }] }] },
+      ],
+    });
+    expect(inside(`<app:Room>text<app:side>${wall}</app:side></app:Room>`)).toMatchObject({
+      kind: "xml",
     });
   });
 

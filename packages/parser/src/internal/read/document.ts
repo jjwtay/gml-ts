@@ -1,6 +1,6 @@
 /** Reads the features of a document, and gives its geometries to the generated parsers. */
 import { getChildren, isXmlText, XmlDataError } from "@xmlez/adapter";
-import type { XmlDocument, XmlReadOptions } from "@xmlez/adapter";
+import type { XmlDocument, XmlElement, XmlReadOptions } from "@xmlez/adapter";
 
 import type {
   GmlBoundedBy,
@@ -42,6 +42,8 @@ interface Context<V extends GmlVersion> {
   readonly onReport: (report: GmlReadReport) => void;
   /** Collects the prefixes of the names that were read. */
   readonly prefixes: Map<string, string>;
+  /** Whether an element is a feature, for those that were looked at. */
+  readonly features: WeakMap<XmlElement, boolean>;
 }
 
 /** The scope of a document that declares nothing. */
@@ -149,13 +151,44 @@ function geometryIn<V extends GmlVersion>(
   return located.namespace === support.namespace ? geometryCodec(support, located.name) : undefined;
 }
 
-/** Whether an element in a property is a feature: one that is not of GML and has an id. */
+/** What a property has in it: one geometry, only features, or anything else. */
+function contentKind<V extends GmlVersion>(
+  property: Located,
+  children: readonly Located[],
+  context: Context<V>,
+): "geometry" | "features" | "other" {
+  const [first] = children;
+  if (first === undefined || !isBlank(textOf(property.element))) {
+    return "other";
+  }
+  if (children.length === 1 && geometryIn(first, context) !== undefined) {
+    return "geometry";
+  }
+  return children.every((child) => isFeature(child, context)) ? "features" : "other";
+}
+
+/**
+ * Whether an element in a property is a feature: one that is not of GML and has
+ * an id, or a property with a geometry or a feature. The surfaces of a building in
+ * CityGML often have no id, and its solid has links to the polygons in them.
+ */
 function isFeature<V extends GmlVersion>(located: Located, context: Context<V>): boolean {
-  return (
-    located.namespace !== GML_NAMESPACE &&
-    located.namespace !== GML32_NAMESPACE &&
-    identified(located, context).id !== undefined
-  );
+  const { element, namespace } = located;
+  if (namespace === GML_NAMESPACE || namespace === GML32_NAMESPACE) {
+    return false;
+  }
+  const known = context.features.get(element);
+  if (known !== undefined) {
+    return known;
+  }
+  const result =
+    identified(located, context).id !== undefined ||
+    (isBlank(textOf(element)) &&
+      locateChildren(located, context.aliases).some(
+        (child) => contentKind(child, locateChildren(child, context.aliases), context) !== "other",
+      ));
+  context.features.set(element, result);
+  return result;
 }
 
 function readProperty<V extends GmlVersion>(located: Located, context: Context<V>): GmlProperty<V> {
@@ -170,19 +203,19 @@ function readProperty<V extends GmlVersion>(located: Located, context: Context<V
   if (first === undefined) {
     return { kind: "text", ...base, text };
   }
-  if (isBlank(text)) {
-    const codec = children.length === 1 ? geometryIn(first, context) : undefined;
-    if (codec !== undefined) {
-      const geometry = unlessInvalid(first, context, () => readWith(codec, first, context));
-      if (geometry !== undefined) {
-        return { kind: "geometry", ...base, geometry };
-      }
-    } else if (children.every((child) => isFeature(child, context))) {
-      return {
-        kind: "features",
-        ...base,
-        features: children.map((child) => readFeature(child, context)),
-      };
+  const kind = contentKind(located, children, context);
+  if (kind === "features") {
+    return {
+      kind,
+      ...base,
+      features: children.map((child) => readFeature(child, context)),
+    };
+  }
+  const codec = kind === "geometry" ? geometryIn(first, context) : undefined;
+  if (codec !== undefined) {
+    const geometry = unlessInvalid(first, context, () => readWith(codec, first, context));
+    if (geometry !== undefined) {
+      return { kind: "geometry", ...base, geometry };
     }
   }
   const content = getChildren(element).filter(
@@ -220,6 +253,12 @@ function readBounds<V extends GmlVersion>(
   return unlessInvalid(located, context, () => readWith(support.boundedBy, located, asGml));
 }
 
+/** Whether an element says that it has no value, which its attributes tell more of. */
+function isNil<V extends GmlVersion>(located: Located, { aliases }: Context<V>): boolean {
+  const nil = attributesOf(located, aliases)[`{${XSI_NAMESPACE}}nil`]?.trim();
+  return nil === "true" || nil === "1";
+}
+
 /** Reads the children of a feature or collection: its bounds and its properties. */
 function readProperties<V extends GmlVersion>(
   parent: Located,
@@ -233,7 +272,7 @@ function readProperties<V extends GmlVersion>(
   let boundedBy: GmlBoundedBy<V> | undefined;
   const properties: GmlProperty<V>[] = [];
   for (const child of children) {
-    if (boundedBy === undefined && isBounds(parent, child, context)) {
+    if (boundedBy === undefined && isBounds(parent, child, context) && !isNil(child, context)) {
       boundedBy = readBounds(child, context);
       if (boundedBy !== undefined) {
         continue;
@@ -352,6 +391,7 @@ export function readXml<V extends GmlVersion>(
     options: xmlReadOptions(options),
     onReport: options.onReport ?? (() => {}),
     prefixes: new Map(),
+    features: new WeakMap(),
   };
   const root = locateRoot(document[0], baseScope(options, support.namespace), aliases);
   const content = readContent(root, context);
