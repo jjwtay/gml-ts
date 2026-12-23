@@ -1,0 +1,166 @@
+import { XmlDataError } from "@xmlez/adapter";
+import { fastXmlParserAdapter as adapter } from "@xmlez/adapter-fast-xml-parser";
+import { describe, expect, expectTypeOf, it } from "vitest";
+
+import * as gml31 from "../src/gml31.js";
+import {
+  type Gml32Document,
+  type GmlDocument,
+  type GmlReadReport,
+  parseGml,
+  strictReadOptions,
+} from "../src/index.js";
+import { GEOMETRY_31, ROAD_2, ROADS_32 } from "./documents.js";
+
+const APP = "urn:app";
+const GML32 = "http://www.opengis.net/gml/3.2";
+
+function reported(xml: string, errors: "throw" | "report" = "report") {
+  const reports: GmlReadReport[] = [];
+  const document = parseGml(xml, adapter, { errors, onReport: (report) => reports.push(report) });
+  return { document, reports };
+}
+
+const road = (content: string, attributes = "") =>
+  `<app:Road xmlns:app="${APP}" xmlns:gml="${GML32}" ${attributes}>${content}</app:Road>`;
+
+describe("parseGml", () => {
+  it("reads the features of an application schema", () => {
+    const { version, content } = parseGml(ROADS_32, adapter);
+    expect(version).toBe("3.2");
+    expect(content).toMatchObject({
+      kind: "FeatureCollection",
+      name: "FeatureCollection",
+      namespace: "http://www.opengis.net/wfs/2.0",
+      attributes: { numberMatched: "2", numberReturned: "2" },
+      members: [
+        {
+          kind: "Feature",
+          name: "Road",
+          namespace: APP,
+          id: "r1",
+          boundedBy: { Envelope: { srsName: "EPSG:4326" } },
+          properties: [
+            { kind: "text", name: "name", namespace: GML32, text: "Main" },
+            { kind: "text", name: "lanes", namespace: APP, text: "2", attributes: { uom: "1" } },
+            {
+              kind: "geometry",
+              name: "line",
+              geometry: { kind: "LineString", posList: { value: [1, 2, 3, 4] } },
+            },
+            {
+              kind: "features",
+              name: "owner",
+              features: [{ name: "Person", id: "p1", properties: [{ text: "Ann" }] }],
+            },
+            { kind: "xml", name: "details" },
+          ],
+        },
+        { kind: "FeatureReference", href: "http://example.com/r2" },
+      ],
+    });
+  });
+
+  it("reads GML 2, with the fid of a feature as its id", () => {
+    expect(parseGml(ROAD_2, adapter)).toMatchObject({
+      version: "2",
+      content: {
+        boundedBy: { Box: { coordinates: { value: "0,0 1,1" } } },
+        members: [{ id: "r1", properties: [{ geometry: { kind: "Point" } }] }],
+      },
+    });
+  });
+
+  it("reads a document that is one geometry", () => {
+    expect(parseGml(GEOMETRY_31, adapter)).toMatchObject({
+      version: "3.1",
+      content: { kind: "Geometry", geometry: { kind: "Point", pos: { value: [1, 2] } } },
+    });
+  });
+
+  it("reads several features in one gml:featureMembers", () => {
+    const xml = `<gml:FeatureCollection xmlns:gml="${GML32}" gml:id="c"><gml:featureMembers><A gml:id="a"/><B gml:id="b"/></gml:featureMembers></gml:FeatureCollection>`;
+    expect(parseGml(xml, adapter).content).toMatchObject({
+      id: "c",
+      members: [
+        { name: "A", namespace: "" },
+        { name: "B", id: "b" },
+      ],
+    });
+  });
+
+  it("reads the members of a CityGML model", () => {
+    const xml = `<c:CityModel xmlns:c="http://www.opengis.net/citygml/2.0" xmlns:gml="http://www.opengis.net/gml"><c:cityObjectMember><c:Building gml:id="b"/></c:cityObjectMember></c:CityModel>`;
+    expect(parseGml(xml, adapter).content).toMatchObject({
+      kind: "FeatureCollection",
+      name: "CityModel",
+      members: [{ name: "Building", id: "b" }],
+    });
+  });
+
+  it("reads a geometry whose gml prefix is not declared, as databases write it", () => {
+    const xml = "<gml:Point><gml:pos>1 2</gml:pos></gml:Point>";
+    expect(parseGml(xml, adapter)).toMatchObject({ version: "3.1", content: { kind: "Geometry" } });
+    expect(parseGml(xml, adapter, { read: strictReadOptions }).content.kind).toBe("Feature");
+  });
+
+  it("does not need the srsName that the schema of GML 2 has for collections", () => {
+    const xml =
+      '<gml:MultiPoint xmlns:gml="http://www.opengis.net/gml"><gml:pointMember><gml:Point><gml:coordinates>1,2</gml:coordinates></gml:Point></gml:pointMember></gml:MultiPoint>';
+    expect(parseGml(xml, adapter)).toMatchObject({ version: "2", content: { kind: "Geometry" } });
+  });
+
+  it("reads as another version when told to", () => {
+    const { version, content } = parseGml(GEOMETRY_31, adapter, { version: "3.2" });
+    expect(version).toBe("3.2");
+    expect(content).toMatchObject({ kind: "Geometry", geometry: { kind: "Point" } });
+  });
+
+  it("throws with the whole path of what cannot be read", () => {
+    const xml = road("<app:at><gml:Point><gml:pos>1 x</gml:pos></gml:Point></app:at>");
+    expect(() => parseGml(xml, adapter)).toThrow(XmlDataError);
+    expect(() => parseGml(xml, adapter)).toThrow(/\/Road\/at\/Point\/pos/);
+  });
+
+  it("goes on after an error with errors: report", () => {
+    const xml = road(
+      "<app:a>1</app:a><app:at><gml:Point><gml:pos>1 x</gml:pos></gml:Point></app:at>",
+    );
+    const { document, reports } = reported(xml);
+    expect(document.content).toMatchObject({ properties: [{ text: "1" }, { name: "at" }] });
+    expect(reports).toMatchObject([{ reason: "invalid", path: "/Road/at/Point/pos" }]);
+  });
+
+  it("keeps as XML what is required and cannot be read", () => {
+    const { document, reports } = reported(
+      road("<app:at><gml:Curve><gml:name>c</gml:name></gml:Curve></app:at>"),
+    );
+    expect(document.content).toMatchObject({ properties: [{ kind: "xml", name: "at" }] });
+    expect(reports).toMatchObject([{ reason: "invalid" }]);
+    expect(reports[0]?.path).toMatch(/^\/Road\/at\/Curve/);
+  });
+
+  it("reports what it leaves out", () => {
+    const xml = road("lost<app:at><gml:Point><gml:pos>1 2</gml:pos><gml:q/></gml:Point></app:at>");
+    expect(reported(xml, "throw").reports).toMatchObject([
+      { reason: "unknownText", path: "/Road" },
+      { reason: "unknownElement", path: "/Road/at/Point/q" },
+    ]);
+  });
+
+  it("needs onReport for errors: report", () => {
+    expect(() => parseGml(ROADS_32, adapter, { errors: "report" })).toThrow(TypeError);
+  });
+
+  it("has types that follow the version", () => {
+    const document: GmlDocument = parseGml(ROADS_32, adapter);
+    if (document.version === "3.2") {
+      expectTypeOf(document).toEqualTypeOf<Gml32Document>();
+    }
+    expectTypeOf(gml31.parseGml).returns.toHaveProperty("version").toEqualTypeOf<"3.1">();
+  });
+
+  it("reads one version at its entry point", () => {
+    expect(gml31.parseGml(GEOMETRY_31, adapter)).toEqual(parseGml(GEOMETRY_31, adapter));
+  });
+});

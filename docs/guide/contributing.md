@@ -43,6 +43,10 @@ The SHA-256 of each is pinned in `scripts/generate/downloaded-schemas.ts`, and
 generation fails when the published file is another one. To take a new
 version, review what it changes, update the hash and generate again.
 
+Where a schema is narrower than real files, `scripts/generate/schema-amendments.ts`
+changes it before the types are generated. So far that is the `srsName` of
+collections in GML 2.
+
 A warning of the generator stops it, unless it is in the `knownWarnings` of the
 target. Name a target to generate only that: `npm run generate -- gml2`.
 
@@ -62,3 +66,10 @@ Packages are published with only `dist`. In this repository each package's
 source, so that tests never need a build; `scripts/source-condition.ts`
 removes it from `package.json` while a package is packed (`prepack`) and
 puts it back afterwards (`postpack`).
+
+## Test fixtures
+
+`packages/parser/tests/fixtures/openlayers/` holds unmodified files of
+OpenLayers, with its licence. Each is read and written again, and has to contain
+the same elements, attributes and text. Add files of others only when their
+licence allows redistribution.

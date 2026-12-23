@@ -1,8 +1,7 @@
 {
   "name": "@gml-ts/geojson",
   "version": "0.0.0",
-  "private": true,
-  "description": "Converts GML documents of @gml-ts/parser to GeoJSON and back.",
+  "description": "Converts GML 2.1.2, 3.1.1 and 3.2.1 documents of @gml-ts/parser to GeoJSON and back.",
   "keywords": [
     "converter",
     "geojson",
@@ -39,6 +38,10 @@
     "typecheck": "tsc -p tsconfig.json",
     "prepack": "node ../../scripts/source-condition.ts strip",
     "postpack": "node ../../scripts/source-condition.ts restore"
+  },
+  "dependencies": {
+    "@types/geojson": "^7946.0.16",
+    "@xmlez/adapter": "^0.12.0"
   },
   "peerDependencies": {
     "@gml-ts/parser": "^0.0.0"

@@ -1594,11 +1594,11 @@ function readGeometryCollectionType(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}geometryMember","{http://www.opengis.net/gml}pointMember","{http://www.opengis.net/gml}lineStringMember","{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = choice<$gml2.GeometryMember | $gml2.PointMember | $gml2.LineStringMember | $gml2.PolygonMember>(element, path, scope, { "{http://www.opengis.net/gml}geometryMember": readGeometryMember, "{http://www.opengis.net/gml}pointMember": readPointMember, "{http://www.opengis.net/gml}lineStringMember": readLineStringMember, "{http://www.opengis.net/gml}polygonMember": readPolygonMember }, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     geometryMember: v2,
   };
 }
@@ -1609,7 +1609,9 @@ function writeGeometryCollectionType(value: $gml2.GeometryCollectionType, name: 
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.geometryMember) {
     switch (item.kind) {
       case "geometryMember":
@@ -2704,11 +2706,11 @@ function readMultiGeometry(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}geometryMember","{http://www.opengis.net/gml}pointMember","{http://www.opengis.net/gml}lineStringMember","{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = choice<$gml2.GeometryMember | $gml2.PointMember | $gml2.LineStringMember | $gml2.PolygonMember>(element, path, scope, { "{http://www.opengis.net/gml}geometryMember": readGeometryMember, "{http://www.opengis.net/gml}pointMember": readPointMember, "{http://www.opengis.net/gml}lineStringMember": readLineStringMember, "{http://www.opengis.net/gml}polygonMember": readPolygonMember }, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     geometryMember: v2,
     kind: "MultiGeometry",
   };
@@ -2720,7 +2722,9 @@ function writeMultiGeometry(value: $gml2.MultiGeometry, name: string): XmlElemen
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.geometryMember) {
     switch (item.kind) {
       case "geometryMember":
@@ -2815,11 +2819,11 @@ function readMultiLineString(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}lineStringMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = many(element, path, scope, "{http://www.opengis.net/gml}lineStringMember", readLineStringMemberType, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     lineStringMember: v2,
     kind: "MultiLineString",
   };
@@ -2831,7 +2835,9 @@ function writeMultiLineString(value: $gml2.MultiLineString, name: string): XmlEl
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.lineStringMember) {
     children.push(writeLineStringMemberType(item, "gml:lineStringMember"));
   }
@@ -2913,11 +2919,11 @@ function readMultiLineStringType(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}lineStringMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = many(element, path, scope, "{http://www.opengis.net/gml}lineStringMember", readLineStringMemberType, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     lineStringMember: v2,
   };
 }
@@ -2928,7 +2934,9 @@ function writeMultiLineStringType(value: $gml2.MultiLineStringType, name: string
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.lineStringMember) {
     children.push(writeLineStringMemberType(item, "gml:lineStringMember"));
   }
@@ -3010,11 +3018,11 @@ function readMultiPoint(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}pointMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = many(element, path, scope, "{http://www.opengis.net/gml}pointMember", readPointMemberType, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     pointMember: v2,
     kind: "MultiPoint",
   };
@@ -3026,7 +3034,9 @@ function writeMultiPoint(value: $gml2.MultiPoint, name: string): XmlElement {
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.pointMember) {
     children.push(writePointMemberType(item, "gml:pointMember"));
   }
@@ -3108,11 +3118,11 @@ function readMultiPointType(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}pointMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = many(element, path, scope, "{http://www.opengis.net/gml}pointMember", readPointMemberType, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     pointMember: v2,
   };
 }
@@ -3123,7 +3133,9 @@ function writeMultiPointType(value: $gml2.MultiPointType, name: string): XmlElem
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.pointMember) {
     children.push(writePointMemberType(item, "gml:pointMember"));
   }
@@ -3140,11 +3152,11 @@ function readMultiPolygon(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = many(element, path, scope, "{http://www.opengis.net/gml}polygonMember", readPolygonMemberType, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     polygonMember: v2,
     kind: "MultiPolygon",
   };
@@ -3156,7 +3168,9 @@ function writeMultiPolygon(value: $gml2.MultiPolygon, name: string): XmlElement 
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.polygonMember) {
     children.push(writePolygonMemberType(item, "gml:polygonMember"));
   }
@@ -3238,11 +3252,11 @@ function readMultiPolygonType(
     reportUnread(element, path, scope, ["{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
-  const v1 = required(attribute(element, "srsName", path, scalarString, options, true), path + "/@srsName");
+  const v1 = attribute(element, "srsName", path, scalarString, options);
   const v2 = many(element, path, scope, "{http://www.opengis.net/gml}polygonMember", readPolygonMemberType, options);
   return {
     ...(v0 === undefined ? {} : { gid: v0 }),
-    srsName: v1,
+    ...(v1 === undefined ? {} : { srsName: v1 }),
     polygonMember: v2,
   };
 }
@@ -3253,7 +3267,9 @@ function writeMultiPolygonType(value: $gml2.MultiPolygonType, name: string): Xml
   if (value.gid !== undefined) {
     attributes["gid"] = String(value.gid);
   }
-  attributes["srsName"] = String(value.srsName);
+  if (value.srsName !== undefined) {
+    attributes["srsName"] = String(value.srsName);
+  }
   for (const item of value.polygonMember) {
     children.push(writePolygonMemberType(item, "gml:polygonMember"));
   }

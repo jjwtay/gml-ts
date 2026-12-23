@@ -1,4 +1,43 @@
 /**
  * Public API entry point for @gml-ts/parser. Re-exports only.
  */
-export type { GmlVersion } from "./types.js";
+export { buildGml } from "./internal/build.js";
+export {
+  CoordinatesError,
+  formatCoordinates,
+  formatPosList,
+  parseCoordinates,
+  parsePosList,
+} from "./internal/coordinates.js";
+export type { CoordinatesText, Position } from "./internal/coordinates.js";
+export { featuresOf } from "./internal/features-of.js";
+export type { VisitedFeature } from "./internal/features-of.js";
+export { detectGmlVersion, parseGml } from "./internal/parse.js";
+export { defaultReadOptions, strictReadOptions } from "./internal/read-options.js";
+export { parseSrsName } from "./internal/srs-name.js";
+export type { SrsName } from "./internal/srs-name.js";
+export type {
+  BuildGmlOptions,
+  Gml2Document,
+  Gml31Document,
+  Gml32Document,
+  GmlBoundedBy,
+  GmlContent,
+  GmlDocument,
+  GmlDocumentContent,
+  GmlFeature,
+  GmlFeatureCollection,
+  GmlFeatureReference,
+  GmlFeaturesProperty,
+  GmlGeometry,
+  GmlGeometryContent,
+  GmlGeometryProperty,
+  GmlProperty,
+  GmlReadOptions,
+  GmlReadReport,
+  GmlTextProperty,
+  GmlVersion,
+  GmlXmlProperty,
+  ParseGmlOptions,
+  ParseGmlVersionOptions,
+} from "./types.js";

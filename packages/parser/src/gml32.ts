@@ -1,5 +1,27 @@
 /**
- * Entry point `@gml-ts/parser/gml32`: a parse and a build function for each
- * global element of GML 3.2.1 (ISO 19136), typed by `@gml-ts/gml32`. Re-exports only.
+ * Entry point `@gml-ts/parser/gml32`: parses and builds GML 3.2.1 only, and has
+ * a parse and a build function for each of its global elements, typed by
+ * `@gml-ts/gml32`. Re-exports only.
  */
 export * from "./generated/gml32.xml.js";
+export {
+  CoordinatesError,
+  formatCoordinates,
+  formatPosList,
+  parseCoordinates,
+  parsePosList,
+} from "./internal/coordinates.js";
+export type { CoordinatesText, Position } from "./internal/coordinates.js";
+export { featuresOf } from "./internal/features-of.js";
+export type { VisitedFeature } from "./internal/features-of.js";
+export { buildGml, parseGml } from "./internal/gml32.js";
+export { defaultReadOptions, strictReadOptions } from "./internal/read-options.js";
+export { parseSrsName } from "./internal/srs-name.js";
+export type { SrsName } from "./internal/srs-name.js";
+export type {
+  BuildGmlOptions,
+  Gml32Document,
+  GmlReadOptions,
+  GmlReadReport,
+  ParseGmlVersionOptions,
+} from "./types.js";

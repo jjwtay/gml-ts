@@ -22,6 +22,7 @@ describe("API_PACKAGES", () => {
     );
     expect(API_PACKAGES.map((entry) => entry.name)).toEqual([
       "@gml-ts/parser",
+      "@gml-ts/geojson",
       "@gml-ts/gml32",
       "@gml-ts/gml31",
       "@gml-ts/gml2",

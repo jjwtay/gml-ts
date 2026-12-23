@@ -4,7 +4,7 @@ layout: home
 hero:
   name: gml-ts
   text: Typed GML for TypeScript
-  tagline: Types generated from the GML schemas, and parsers and builders for each version.
+  tagline: Types generated from the GML schemas, a parser for features of any schema, and GeoJSON both ways.
   actions:
     - theme: brand
       text: Get started
@@ -18,9 +18,13 @@ hero:
 
 features:
   - title: Parse and build
-    details: A parse and a build function for every global element of each version.
+    details: parseGml reads GML 2, 3.1 and 3.2 and tells you which. It gives the features of any application schema, with typed geometries. buildGml writes them back.
     link: /packages/parser
     linkText: "@gml-ts/parser"
+  - title: GeoJSON, both ways
+    details: toGeoJson converts a parsed document for web maps, with the axes in the right order. fromGeoJson goes the other way.
+    link: /packages/geojson
+    linkText: "@gml-ts/geojson"
   - title: GML 3.2
     details: Types for GML 3.2.1 (ISO 19136), with the ISO 19139 metadata it imports.
     link: /packages/gml32

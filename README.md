@@ -1,35 +1,37 @@
 # gml-ts
 
-Typed GML for TypeScript: types generated from the GML schemas, and parsers and
-builders generated from the types. A sibling of
-[kml-ts](https://github.com/jjwtay/kml-ts).
+Typed GML for TypeScript: types generated from the GML schemas, a parser and
+builder for features of any application schema, and GeoJSON both ways. A sibling
+of [kml-ts](https://github.com/jjwtay/kml-ts).
 
 Early work: nothing is published yet.
 
 ## Packages
 
-| Package                               | What it is                                    |
-| ------------------------------------- | --------------------------------------------- |
-| [`@gml-ts/parser`](packages/parser)   | Parses and builds GML as typed objects.       |
-| [`@gml-ts/gml32`](packages/gml32)     | Types for OGC GML 3.2.1 (ISO 19136).          |
-| [`@gml-ts/gml31`](packages/gml31)     | Types for OGC GML 3.1.1.                      |
-| [`@gml-ts/gml2`](packages/gml2)       | Types for OGC GML 2.1.2.                      |
-| [`@gml-ts/geojson`](packages/geojson) | GML to GeoJSON and back. Not implemented yet. |
+| Package                               | What it is                                                     |
+| ------------------------------------- | -------------------------------------------------------------- |
+| [`@gml-ts/parser`](packages/parser)   | Parses GML into features with typed geometries, and builds it. |
+| [`@gml-ts/geojson`](packages/geojson) | Converts GML to GeoJSON and back.                              |
+| [`@gml-ts/gml32`](packages/gml32)     | Types for OGC GML 3.2.1 (ISO 19136).                           |
+| [`@gml-ts/gml31`](packages/gml31)     | Types for OGC GML 3.1.1.                                       |
+| [`@gml-ts/gml2`](packages/gml2)       | Types for OGC GML 2.1.2.                                       |
 
 ```ts
+import { toGeoJson } from "@gml-ts/geojson";
+import { buildGml, featuresOf, parseGml } from "@gml-ts/parser";
 import { fastXmlParserAdapter } from "@xmlez/adapter-fast-xml-parser";
-import { buildPoint, parsePoint } from "@gml-ts/parser/gml32";
 
-const point = parsePoint(xml, fastXmlParserAdapter);
-point.pos?.value; // [52.5, 13.4], in the order of the document
+const document = parseGml(xml, fastXmlParserAdapter); // GML 2, 3.1 or 3.2
+for (const { feature } of featuresOf(document)) {
+  console.log(feature.name, feature.id, feature.properties);
+}
 
-const again = buildPoint(point, fastXmlParserAdapter);
+const geojson = toGeoJson(document); // for web maps
+const again = buildGml(document, fastXmlParserAdapter);
 ```
 
-**Features of an application schema are not read yet.** An element that GML
-does not define, such as `<app:Road>` in a `<gml:featureMember>`, is left out
-of the result without an error. Pass `onReport` in the options of a parse
-function to be told of each one.
+Files that are not quite valid GML are read too; see
+[`@gml-ts/parser`](packages/parser#files-that-are-not-valid-gml).
 
 ## How it is put together
 
@@ -40,6 +42,9 @@ function to be told of each one.
   [`@xmlez/xsd-codegen`](https://github.com/jjwtay/xmlez), into
   `packages/<version>/src/generated/`, and the parser of each version from
   those types with `@xmlez/xml-docs`, into `packages/parser/src/generated/`.
+- `@gml-ts/parser` adds what the schemas cannot give: the detection of the
+  version, and the features, which each dataset defines for itself. It reads them
+  by hand and gives the geometries in them to the generated parsers.
 
 ## Development
 
@@ -61,5 +66,9 @@ The conventions are in [AGENTS.md](AGENTS.md). Releases are versioned with
 
 ## License
 
-[MIT](LICENSE). It covers the code of this repository, and not the XML Schemas in
-`schemas/`, which keep the terms of the Open Geospatial Consortium.
+[MIT](LICENSE). It covers the code of this repository, and not the files that
+others wrote, which keep their own terms:
+
+- the XML Schemas in `schemas/`, of the Open Geospatial Consortium;
+- the GML files of OpenLayers that the tests read, in
+  `packages/parser/tests/fixtures/openlayers/`.

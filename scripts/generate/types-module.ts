@@ -5,18 +5,20 @@ import { fastXmlParserAdapter } from "@xmlez/adapter-fast-xml-parser";
 import { generateTypesFromXsd } from "@xmlez/xsd-codegen";
 
 import { DOWNLOADED_SCHEMAS, downloadedSchema, schemaCacheDir } from "./downloaded-schemas.ts";
+import { amendedSchema } from "./schema-amendments.ts";
 import type { GenerateTarget } from "./targets.ts";
 import { vendoredSchemaLoader } from "./vendored-schemas.ts";
 import { checkWarnings } from "./warnings.ts";
 
-/** Reads a schema from its committed copy, or downloads one that has none. */
+/** Reads a schema from its committed copy, or downloads one that has none, and amends it. */
 function schemaLoader(root: string): (location: string) => Promise<string> {
   const vendored = vendoredSchemaLoader(path.join(root, "schemas"));
-  return (location) => {
+  return async (location) => {
     const sha256 = DOWNLOADED_SCHEMAS[location];
-    return sha256 === undefined
+    const schema = await (sha256 === undefined
       ? vendored(location)
-      : downloadedSchema(location, sha256, schemaCacheDir(root));
+      : downloadedSchema(location, sha256, schemaCacheDir(root)));
+    return amendedSchema(location, schema);
   };
 }
 
