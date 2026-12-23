@@ -19,8 +19,9 @@ export interface TargetFiles {
 }
 
 /**
- * `gml:GenericMetaData` holds any text and elements. Its elements are kept, and
- * text between them is not. GML 3.2 deprecates it.
+ * `gml:GenericMetaData` holds any text and elements. Its text is kept, whatever the
+ * warning says: in `content` in GML 3.2, and in `value` in GML 3.1, where it is
+ * written before the elements. GML 3.2 deprecates it.
  */
 const GENERIC_META_DATA =
   'complexType "GenericMetaDataType": mixed content in an extension is not supported; text between child elements is not modelled';
