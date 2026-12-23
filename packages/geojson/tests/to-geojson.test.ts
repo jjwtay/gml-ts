@@ -295,6 +295,35 @@ describe("the geometries of toGeoJson", () => {
     expect(geometry(lineOfThree("", ' srsDimension="3"'))).toEqual(expected);
   });
 
+  it.each(["urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773", "urn:ogc:def:crs:EPSG::4979"])(
+    "have positions of three numbers, with the latitude first, in %s",
+    (srsName) => {
+      expect(geometry(lineOfThree(` srsName="${srsName}"`))).toEqual({
+        type: "LineString",
+        coordinates: [
+          [2, 1, 3],
+          [5, 4, 6],
+        ],
+      });
+    },
+  );
+
+  it.each([
+    "urn:ogc:def:crs,crs:EPSG::25832,crs:EPSG::5783",
+    "urn:ogc:def:crs:EPSG::7415",
+    "EPSG:5555",
+  ])("have positions of three numbers in %s, a system with a height", (srsName) => {
+    const line = lineOfThree(` srsName="${srsName}"`);
+    expect(() => geometry(line)).toThrow(/reproject/);
+    expect(geometry(line, { reproject: false })).toEqual({
+      type: "LineString",
+      coordinates: [
+        [1, 2, 3],
+        [4, 5, 6],
+      ],
+    });
+  });
+
   describe("with bounds that tell how many numbers a position has", () => {
     const ofThree = {
       type: "LineString",

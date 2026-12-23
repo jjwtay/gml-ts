@@ -73,6 +73,47 @@ describe("parseSrsName", () => {
     expectTypeOf<SrsName["axisOrder"]>().toEqualTypeOf<"xy" | "yx" | undefined>();
   });
 
+  const UTM = { authority: "EPSG", code: "25832", axisOrder: "xy" };
+  const GAUSS_KRUGER = { authority: "EPSG", code: "31468", axisOrder: "yx" };
+  const HEIGHT = { authority: "EPSG", code: "5783" };
+  const OGC_URL = "http://www.opengis.net/def";
+  it.each([
+    ["urn:ogc:def:crs,crs:EPSG::25832,crs:EPSG::5783", UTM],
+    ["urn:ogc:def:crs,crs:EPSG:6.12:25832,crs:EPSG:6.12:5783", UTM],
+    ["urn:ogc:def:crs,crs:EPSG::31468,crs:EPSG::5783", GAUSS_KRUGER],
+    [
+      `${OGC_URL}/crs-compound?1=${OGC_URL}/crs/EPSG/0/31468&2=${OGC_URL}/crs/EPSG/0/5783`,
+      GAUSS_KRUGER,
+    ],
+    [
+      `${OGC_URL}/crs-compound?1=${encodeURIComponent(`${OGC_URL}/crs/EPSG/0/25832`)}&2=${encodeURIComponent(`${OGC_URL}/crs/EPSG/0/5783`)}`,
+      UTM,
+    ],
+    ["EPSG:25832+5783", UTM],
+    // The older form has x first here as well.
+    ["EPSG:31468+5783", { ...GAUSS_KRUGER, axisOrder: "xy" }],
+    ["EPSG:25832+EPSG:5783", UTM],
+  ])("reads the horizontal and the vertical system of %s", (srsName, horizontal) => {
+    expect(parseSrsName(srsName)).toEqual({ ...horizontal, vertical: HEIGHT });
+  });
+
+  it("does not guess the order of an unknown system with a height", () => {
+    expect(parseSrsName("urn:ogc:def:crs,crs:EPSG::20004,crs:EPSG::5783")).toMatchObject({
+      code: "20004",
+      axisOrder: undefined,
+    });
+  });
+
+  it.each([
+    "urn:ogc:def:crs,crs:EPSG::25832",
+    "urn:ogc:def:crs,crs:EPSG::25832,cs:EPSG::4400",
+    "http://www.opengis.net/def/crs-compound?1=x&2=y",
+    "http://www.opengis.net/def/crs-compound?1=%&2=%",
+    "EPSG:25832+",
+  ])("does not know the incomplete name %s", (srsName) => {
+    expect(parseSrsName(srsName)).toBeUndefined();
+  });
+
   it("does not know other names", () => {
     expect(parseSrsName("#local")).toBeUndefined();
   });

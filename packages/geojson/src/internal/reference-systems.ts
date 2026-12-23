@@ -16,8 +16,25 @@ const LIKE_WGS84 = new Set([
   "6668", // JGD2011
   "6697", // JGD2011, with a height
 ]);
-/** Those with three coordinates. */
-const WITH_HEIGHT = new Set(["4979", "4937", "6697"]);
+/** The more common systems with three coordinates, as [first, last] codes. */
+const WITH_HEIGHT: readonly (readonly [number, number])[] = [
+  [4937, 4937], // ETRS89
+  [4979, 4979], // WGS 84
+  [5554, 5556], // Germany
+  [5698, 5699], // France
+  [5845, 5857], // Sweden
+  [5972, 5976], // Norway
+  [6319, 6319], // United States
+  [6696, 6697], // Japan
+  [7405, 7405], // Great Britain
+  [7409, 7409], // Europe
+  [7415, 7415], // Netherlands
+  [7423, 7423], // Europe
+  [7843, 7843], // Australia
+  [7912, 7912], // ITRF2014
+  [9518, 9518], // WGS 84
+  [9989, 9989], // ITRF2020
+];
 
 /** Whether the coordinates of `srsName` are longitudes and latitudes that can stay as they are. */
 export function isLikeWgs84(srsName: string): boolean {
@@ -33,7 +50,15 @@ export function isLikeWgs84(srsName: string): boolean {
 /** How many numbers a position of `srsName` has, where its name tells. */
 export function dimensionOf(srsName: string | undefined): number | undefined {
   const srs = srsName === undefined ? undefined : parseSrsName(srsName);
-  return srs?.authority === "EPSG" && WITH_HEIGHT.has(srs.code) ? 3 : undefined;
+  if (srs === undefined) {
+    return undefined;
+  }
+  const code = Number(srs.code);
+  const hasHeight =
+    srs.vertical !== undefined ||
+    (srs.authority === "EPSG" &&
+      WITH_HEIGHT.some(([first, last]) => code >= first && code <= last));
+  return hasHeight ? 3 : undefined;
 }
 
 /** What is wrong when the order of the axes of `srsName` is not known. */

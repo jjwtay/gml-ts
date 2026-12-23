@@ -33,7 +33,8 @@ GeoJSON has the longitude first, in WGS 84. GML can have any reference system.
 - **A geometry without a `srsName`** has that of the `boundedBy` of its feature or
   collection, or of the option `srsName`.
 - **Two or three numbers**: a `<gml:posList>` goes by its `srsDimension` or that of
-  its geometry, and otherwise by the `boundedBy` in the same reference system.
+  its geometry, then by a reference system that has a height, and otherwise by the
+  `boundedBy` in the same reference system.
 - **Other reference systems** need a function, since this package has no library
   for them. It gets the easting first:
 
