@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "types": []
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    {
+      "path": "../gml2/tsconfig.build.json"
+    },
+    {
+      "path": "../gml31/tsconfig.build.json"
+    },
+    {
+      "path": "../gml32/tsconfig.build.json"
+    }
+  ]
+}
