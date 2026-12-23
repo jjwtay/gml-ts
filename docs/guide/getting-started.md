@@ -1,7 +1,5 @@
 # Getting started
 
-Nothing is published to npm yet. Once it is:
-
 ```sh
 npm install @gml-ts/parser @gml-ts/geojson @xmlez/adapter-fast-xml-parser
 ```

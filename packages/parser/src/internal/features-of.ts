@@ -4,6 +4,7 @@ import type {
   GmlFeature,
   GmlFeatureCollection,
   GmlFeatureReference,
+  GmlProperty,
   GmlVersion,
 } from "../types.js";
 
@@ -14,24 +15,38 @@ export interface VisitedFeature<V extends GmlVersion = GmlVersion> {
   readonly parents: readonly (GmlFeature<V> | GmlFeatureCollection<V>)[];
 }
 
+/** The features in `properties`, and in what other schemas add to the geometries there. */
+function* visitProperties<V extends GmlVersion>(
+  properties: readonly GmlProperty<V>[] | undefined,
+  parents: VisitedFeature<V>["parents"],
+): Generator<VisitedFeature<V>, void, undefined> {
+  for (const property of properties ?? []) {
+    if (property.kind === "features") {
+      for (const feature of property.features) {
+        yield* visit<V>(feature, parents);
+      }
+    } else if (property.kind === "geometry") {
+      yield* visitProperties<V>(property.element?.properties, parents);
+    }
+  }
+}
+
 function* visit<V extends GmlVersion>(
   content: GmlContent<V> | GmlFeatureReference,
   parents: VisitedFeature<V>["parents"],
 ): Generator<VisitedFeature<V>, void, undefined> {
-  if (content.kind === "Geometry" || content.kind === "FeatureReference") {
+  if (content.kind === "FeatureReference") {
+    return;
+  }
+  if (content.kind === "Geometry") {
+    yield* visitProperties<V>(content.element?.properties, parents);
     return;
   }
   if (content.kind === "Feature") {
     yield { feature: content, parents };
   }
   const inside = [...parents, content];
-  for (const property of content.properties ?? []) {
-    if (property.kind === "features") {
-      for (const feature of property.features) {
-        yield* visit<V>(feature, inside);
-      }
-    }
-  }
+  yield* visitProperties<V>(content.properties, inside);
   if (content.kind === "FeatureCollection") {
     for (const member of content.members) {
       yield* visit<V>(member, inside);

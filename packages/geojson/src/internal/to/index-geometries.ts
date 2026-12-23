@@ -1,5 +1,5 @@
 /** Finds the geometries of a document by their ids, for the links between them. */
-import type { GmlDocument, GmlGeometry } from "@gml-ts/parser";
+import type { GmlDocument, GmlGeometry, GmlProperty } from "@gml-ts/parser";
 import { featuresOf } from "@gml-ts/parser";
 
 import type { FindGeometry } from "./geometry.js";
@@ -8,16 +8,23 @@ import type { Shape } from "./shape.js";
 /** Properties that have elements of one kind, which they do not say. */
 const KIND_OF_PROPERTY = new Set(["Point", "LineString", "LinearRing", "Polygon", "Shell"]);
 
+/** The geometries in `properties`, and in what other schemas add to them. */
+function* geometriesIn(properties: readonly GmlProperty[] = []): Generator<GmlGeometry> {
+  for (const property of properties) {
+    if (property.kind === "geometry") {
+      yield property.geometry;
+      yield* geometriesIn(property.element?.properties);
+    }
+  }
+}
+
 function* geometriesOf(document: GmlDocument): Generator<GmlGeometry> {
   if (document.content.kind === "Geometry") {
     yield document.content.geometry;
+    yield* geometriesIn(document.content.element?.properties);
   }
   for (const { feature } of featuresOf(document)) {
-    for (const property of feature.properties) {
-      if (property.kind === "geometry") {
-        yield property.geometry;
-      }
-    }
+    yield* geometriesIn(feature.properties);
   }
 }
 

@@ -6,15 +6,15 @@ import {
   type GmlFeature,
   type GmlFeatureReference,
   type GmlGeometry,
-  type GmlGeometryProperty,
 } from "@gml-ts/parser";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 
 import type { GmlProperties, ToGeoJsonOptions, ToGeoJsonReport } from "../types.js";
 import { geometryConverter } from "./to/geometry.js";
 import { geometryFinder } from "./to/index-geometries.js";
+import { mainGeometry } from "./to/main-geometry.js";
 import { type Bounds, projection } from "./to/positions.js";
-import { propertiesOf } from "./to/properties.js";
+import { addedTo, type GeometryValue, propertiesOf } from "./to/properties.js";
 
 type GeoJsonFeature = Feature<Geometry | null, GmlProperties>;
 
@@ -100,22 +100,22 @@ export function toGeoJson(
   }
 
   function featureOf(feature: GmlFeature, outer: Bounds): GeoJsonFeature {
-    const bounds = boundsOf(feature.boundedBy, outer);
-    const main = feature.properties.find(
-      (property): property is GmlGeometryProperty =>
-        property.kind === "geometry" &&
-        (options.geometry === undefined || property.name === options.geometry),
-    );
-    const value = (property: GmlGeometryProperty, owner: GmlFeature) =>
-      geometryOf(property.geometry, boundsOf(owner.boundedBy, bounds), {
-        feature: owner,
-        property,
-      });
+    const path = [feature];
+    const main = mainGeometry(path, feature, options);
+    const value: GeometryValue = (property, owners) => {
+      const bounds = owners.reduce((around, { boundedBy }) => boundsOf(boundedBy, around), outer);
+      const owner = owners.at(-1) ?? feature;
+      return geometryOf(property.geometry, bounds, { feature: owner, property });
+    };
     return {
       type: "Feature",
       ...(feature.id === undefined ? {} : { id: feature.id }),
-      geometry: (main && value(main, feature)) ?? null,
-      properties: propertiesOf(feature, main, options, value),
+      geometry: (main && value(main.property, main.path)) ?? null,
+      properties: propertiesOf(path, feature, {
+        options,
+        main: main?.property,
+        geometryValue: value,
+      }),
     };
   }
 
@@ -123,7 +123,12 @@ export function toGeoJson(
     switch (content.kind) {
       case "Geometry": {
         const geometry = geometryOf(content.geometry, outer, {}) ?? null;
-        return [{ type: "Feature", geometry, properties: {} }];
+        const properties = addedTo(content.element, [], {
+          options,
+          main: undefined,
+          geometryValue: (property) => geometryOf(property.geometry, outer, { property }),
+        });
+        return [{ type: "Feature", geometry, properties: properties ?? {} }];
       }
       case "Feature":
         return [featureOf(content, outer)];

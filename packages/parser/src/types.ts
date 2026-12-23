@@ -49,10 +49,21 @@ export interface GmlTextProperty extends GmlElement {
   readonly text: string;
 }
 
+/**
+ * The element of another schema that a geometry was read from, going by the
+ * option `geometryElements`, with what that schema adds to the geometry.
+ */
+export interface GmlGeometryElement<V extends GmlVersion = GmlVersion> extends GmlElement {
+  /** The elements in it that are not of GML, such as the `elevation` of an `aixm:ElevatedPoint`. */
+  readonly properties?: readonly GmlProperty<V>[];
+}
+
 /** A property with a geometry in it. */
 export interface GmlGeometryProperty<V extends GmlVersion = GmlVersion> extends GmlElement {
   readonly kind: "geometry";
   readonly geometry: GmlGeometry<V>;
+  /** The element that the geometry has in place of that of GML. */
+  readonly element?: GmlGeometryElement<V>;
 }
 
 /** A property with other features in it. */
@@ -111,6 +122,8 @@ export interface GmlFeatureCollection<V extends GmlVersion = GmlVersion> extends
 export interface GmlGeometryContent<V extends GmlVersion = GmlVersion> {
   readonly kind: "Geometry";
   readonly geometry: GmlGeometry<V>;
+  /** The element that the geometry has in place of that of GML. */
+  readonly element?: GmlGeometryElement<V>;
 }
 
 /** What the root element of a document is. Compare `kind` to tell. */
@@ -213,6 +226,8 @@ export interface GmlReadReport {
    *   have it, or not in this place.
    * - `"emptyValue"`: it has no value, and `emptyScalars` is `"absent"`.
    * - `"notPreferred"`: `preferElements` has another element of the same place.
+   * - `"replacedElement"`: an element of `geometryElements` is in a geometry, and
+   *   was read as that of GML. Its name is not in the result.
    *
    * With `errors: "report"` also:
    *
@@ -228,6 +243,7 @@ export interface GmlReadReport {
     | "unknownText"
     | "emptyValue"
     | "notPreferred"
+    | "replacedElement"
     | "invalid"
     | "tooMany"
     | "defaultUsed"
@@ -251,6 +267,26 @@ export interface ParseGmlVersionOptions {
    * @defaultValue {@link defaultReadOptions}
    */
   readonly read?: GmlReadOptions;
+  /**
+   * Elements of other schemas that are geometries: the name of each, as
+   * `{namespace}name`, with that of the geometry of GML that it extends or
+   * renames. What its schema adds is in the `element` of the
+   * {@link GmlGeometryProperty}, and {@link buildGml} writes it again.
+   *
+   * One inside of another geometry is read as that of GML, and `onReport` is
+   * told. A `TypeError` is thrown for one that stands for a geometry that the
+   * version does not have.
+   *
+   * @defaultValue `{}`: such an element is a feature, or kept as XML.
+   *
+   * @example
+   * ```ts
+   * parseGml(xml, adapter, {
+   *   geometryElements: { "{http://www.aixm.aero/schema/5.1.1}ElevatedPoint": "Point" },
+   * });
+   * ```
+   */
+  readonly geometryElements?: Readonly<Record<string, string>>;
   /**
    * What happens with a geometry that is not valid and that `read` does not
    * forgive. `"throw"` throws an `XmlDataError`. `"report"` leaves out what
