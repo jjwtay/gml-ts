@@ -31,6 +31,7 @@ export type {
   GmlFeaturesProperty,
   GmlGeometry,
   GmlGeometryContent,
+  GmlGeometryElement,
   GmlGeometryProperty,
   GmlProperty,
   GmlReadOptions,

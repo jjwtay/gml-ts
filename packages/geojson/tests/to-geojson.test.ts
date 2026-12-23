@@ -522,3 +522,74 @@ describe("the geometries of toGeoJson", () => {
     expect(() => geometry(polygon("0 0 1 1"))).toThrow(CoordinatesError);
   });
 });
+
+const slice = (content: string) =>
+  `<app:timeSlice><app:RoadTimeSlice gml:id="s1"><app:status>open</app:status>${content}</app:RoadTimeSlice></app:timeSlice>`;
+
+const high = (name: string) =>
+  `<app:${name}><app:High srsName="${URN}"><gml:pos>52.5 13.4</gml:pos><app:height uom="M">18</app:height></app:High></app:${name}>`;
+
+describe("the geometry of toGeoJson", () => {
+  const point = `<app:at>${pointIn(URN)}</app:at>`;
+  const nested = { geometrySearch: "nested" } as const;
+  const BERLIN = { type: "Point", coordinates: [13.4, 52.5] };
+
+  it("can be in a feature in a property, when asked for", () => {
+    const [own] = toGeoJson(road(slice(point))).features;
+    expect(own).toMatchObject({ geometry: null, properties: { timeSlice: { at: BERLIN } } });
+    const [found] = toGeoJson(road(slice(point)), nested).features;
+    expect(found?.geometry).toEqual(BERLIN);
+    expect(found?.properties["timeSlice"]).toEqual({
+      "@id": "s1",
+      "@type": "RoadTimeSlice",
+      status: "open",
+    });
+  });
+
+  it("is that of the feature itself when it has one, and else the first", () => {
+    const other = `<app:mid>${pointIn(URN, "1 2")}</app:mid>`;
+    expect(toGeoJson(road(slice(point) + other), nested).features[0]?.geometry).toEqual({
+      type: "Point",
+      coordinates: [2, 1],
+    });
+    expect(toGeoJson(road(slice(point) + slice(other)), nested).features[0]?.geometry).toEqual(
+      BERLIN,
+    );
+    const named = { ...nested, geometry: "mid" };
+    expect(toGeoJson(road(slice(point) + slice(other)), named).features[0]?.geometry).toEqual({
+      type: "Point",
+      coordinates: [2, 1],
+    });
+  });
+
+  it("uses the bounds of the features that it is in", () => {
+    const bounds = `<gml:boundedBy>${envelope(` srsName="${URN}"`, "50 10", "55 15")}</gml:boundedBy>`;
+    const at = "<app:at><gml:Point><gml:pos>52.5 13.4</gml:pos></gml:Point></app:at>";
+    const inner = `<app:part><app:Part gml:id="x">${at}</app:Part></app:part>`;
+    const [feature] = toGeoJson(road(slice(bounds + inner)), nested).features;
+    expect(feature?.geometry).toEqual(BERLIN);
+    expect(propertiesOf(slice(bounds + inner))).toMatchObject({
+      timeSlice: { part: { at: BERLIN } },
+    });
+  });
+
+  it("leaves what another schema adds to it in the properties", () => {
+    const xml = `<app:Road xmlns:app="urn:app" xmlns:gml="${GML}" gml:id="r">${high("at")}${high("mid")}</app:Road>`;
+    const geometryElements = { "{urn:app}High": "Point" };
+    const [feature] = toGeoJson(parseGml(xml, adapter, { geometryElements })).features;
+    expect(feature?.geometry).toEqual(BERLIN);
+    expect(feature?.properties).toEqual({
+      "@type": "Road",
+      at: { height: "18" },
+      mid: { geometry: BERLIN, height: "18" },
+    });
+    const alone = high("at")
+      .replace(/^<app:at><app:High/, `$& xmlns:app="urn:app" xmlns:gml="${GML}"`)
+      .replace("</app:at>", "")
+      .replace("<app:at>", "");
+    const document = parseGml(alone, adapter, { geometryElements, version: "3.2" });
+    expect(toGeoJson(document).features).toEqual([
+      { type: "Feature", geometry: BERLIN, properties: { height: "18" } },
+    ]);
+  });
+});

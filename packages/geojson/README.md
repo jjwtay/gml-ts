@@ -85,8 +85,22 @@ circle. Links to other geometries of the document, such as
 `xlink:href="#surface1"`, are followed. Splines, arcs given by their centre,
 grids and topology have nothing in GeoJSON and are an error.
 
-Geometries that other schemas add, such as `<aixm:ElevatedPoint>`, are not known to
-the parser. They are objects in the properties, with their coordinates as text.
+### Geometries of other schemas
+
+A geometry such as `<aixm:ElevatedPoint>` is converted when the option
+`geometryElements` of `parseGml` says what it stands for. See
+[the parser](../parser#geometries-of-other-schemas).
+
+AIXM has its geometries not in the feature but in a time slice in it.
+`geometrySearch: "nested"` looks there too:
+
+```ts
+toGeoJson(parseGml(xml, adapter, { geometryElements }), { geometrySearch: "nested" });
+```
+
+It takes the first in the document, whatever time it is for. What the schema adds,
+such as the elevation, stays in the properties: `{ location: { elevation: "18" } }`.
+A geometry that is itself in the properties is then the `geometry` of such an object.
 
 ### Errors
 

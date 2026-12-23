@@ -1,5 +1,11 @@
 /** The properties of GeoJSON features. */
-import type { GmlFeature, GmlGeometryProperty, GmlProperty, GmlTextProperty } from "@gml-ts/parser";
+import type {
+  GmlFeature,
+  GmlGeometryElement,
+  GmlGeometryProperty,
+  GmlProperty,
+  GmlTextProperty,
+} from "@gml-ts/parser";
 import { getAttributes, getChildren, getTagName, isXmlText } from "@xmlez/adapter";
 import type { XmlElement, XmlNode } from "@xmlez/adapter";
 import type { Geometry } from "geojson";
@@ -9,10 +15,13 @@ import type { GmlProperties, ToGeoJsonOptions } from "../../types.js";
 const XLINK_HREF = "{http://www.w3.org/1999/xlink}href";
 const XSI_NIL = "{http://www.w3.org/2001/XMLSchema-instance}nil";
 
-/** Converts a geometry that is a property, or gives `undefined` when it cannot be. */
+/**
+ * Converts a geometry that is a property, or gives `undefined` when it cannot be.
+ * `path` has the features that it is in, from the outermost.
+ */
 export type GeometryValue = (
   property: GmlGeometryProperty,
-  feature: GmlFeature,
+  path: readonly GmlFeature[],
 ) => Geometry | undefined;
 
 /** Values by name, with a list for those of a name that is there several times. */
@@ -85,38 +94,83 @@ function isOfGml({ namespace }: GmlProperty): boolean {
   return /^http:\/\/www\.opengis\.net\/gml(?:\/|$)/.test(namespace);
 }
 
-/** The properties of `feature` without `main`, which is its geometry. */
-export function propertiesOf(
-  feature: GmlFeature,
-  main: GmlProperty | undefined,
-  options: ToGeoJsonOptions,
-  geometryValue: GeometryValue,
-): GmlProperties {
-  const { typeName = "@type", values } = options;
-  const own = new Set(
-    feature.properties.filter((property) => !isOfGml(property)).map(({ name }) => name),
-  );
-  const entries = feature.properties.flatMap((property) => {
-    if (property === main) {
-      return [];
-    }
+/** What the properties of a feature are made with. */
+export interface PropertiesContext {
+  readonly options: ToGeoJsonOptions;
+  /** The property that is the geometry of the GeoJSON feature, and so not in its properties. */
+  readonly main: GmlProperty | undefined;
+  readonly geometryValue: GeometryValue;
+}
+
+/** What another schema adds to a geometry, or `undefined` when that is nothing. */
+export function addedTo(
+  element: GmlGeometryElement | undefined,
+  path: readonly GmlFeature[],
+  context: PropertiesContext,
+): Record<string, unknown> | undefined {
+  const { properties = [] } = element ?? {};
+  return element === undefined || properties.length === 0
+    ? undefined
+    : valuesOf({ ...element, kind: "Feature", properties }, path, context);
+}
+
+/** The value of a property with a geometry: GeoJSON, or an object when another schema adds to it. */
+function geometryEntry(
+  property: GmlGeometryProperty,
+  path: readonly GmlFeature[],
+  context: PropertiesContext,
+): unknown {
+  const added = addedTo(property.element, path, context);
+  if (property === context.main) {
+    return added;
+  }
+  const geometry = context.geometryValue(property, path);
+  if (added === undefined || geometry === undefined) {
+    return geometry ?? added;
+  }
+  return grouped([["geometry", geometry] as const, ...Object.entries(added)]);
+}
+
+/** The values of the properties of `owner`. `path` has the features that they are in. */
+function valuesOf(
+  owner: GmlFeature,
+  path: readonly GmlFeature[],
+  context: PropertiesContext,
+): Record<string, unknown> {
+  const { options } = context;
+  const { properties } = owner;
+  const own = new Set(properties.filter((property) => !isOfGml(property)).map(({ name }) => name));
+  const entries = properties.flatMap((property) => {
     const { name } = property;
     const key = isOfGml(property) && own.has(name) ? `gml:${name}` : name;
     switch (property.kind) {
       case "text":
-        return [[key, textValue(property, feature, options)] as const];
+        return [[key, textValue(property, owner, options)] as const];
       case "geometry": {
-        const geometry = geometryValue(property, feature);
-        return geometry === undefined ? [] : [[key, geometry] as const];
+        const value = geometryEntry(property, path, context);
+        return value === undefined ? [] : [[key, value] as const];
       }
       case "features":
         return property.features.map((inner) => {
-          const inside = propertiesOf(inner, undefined, options, geometryValue);
+          const inside = propertiesOf([...path, inner], inner, context);
           return [key, inner.id === undefined ? inside : { "@id": inner.id, ...inside }] as const;
         });
       case "xml":
-        return [[key, xmlValue(property.content, values === "detect")] as const];
+        return [[key, xmlValue(property.content, options.values === "detect")] as const];
     }
   });
-  return { ...(typeName === false ? {} : { [typeName]: feature.name }), ...grouped(entries) };
+  return grouped(entries);
+}
+
+/** The properties of `feature`, the last of `path`, without the geometry of the GeoJSON feature. */
+export function propertiesOf(
+  path: readonly GmlFeature[],
+  feature: GmlFeature,
+  context: PropertiesContext,
+): GmlProperties {
+  const { typeName = "@type" } = context.options;
+  return {
+    ...(typeName === false ? {} : { [typeName]: feature.name }),
+    ...valuesOf(feature, path, context),
+  };
 }

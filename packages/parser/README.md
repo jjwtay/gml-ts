@@ -59,6 +59,34 @@ for (const property of feature.properties) {
 }
 ```
 
+## Geometries of other schemas
+
+Some schemas have geometries of their own. AIXM, for aviation, has an
+`<aixm:ElevatedPoint>`: a `<gml:Point>` with an elevation. `geometryElements` says
+what such an element stands for:
+
+```ts
+const AIXM = "http://www.aixm.aero/schema/5.1.1";
+
+const document = parseGml(xml, fastXmlParserAdapter, {
+  geometryElements: {
+    [`{${AIXM}}Point`]: "Point",
+    [`{${AIXM}}ElevatedPoint`]: "Point",
+    [`{${AIXM}}Curve`]: "Curve",
+    [`{${AIXM}}ElevatedCurve`]: "Curve",
+    [`{${AIXM}}Surface`]: "Surface",
+    [`{${AIXM}}ElevatedSurface`]: "Surface",
+  },
+});
+```
+
+The property then has the `geometry`, and in `element` the name of the element with
+what its schema adds, such as the elevation. `buildGml` writes both again.
+
+Inside of another geometry, such as an `<aixm:Curve>` in the ring of a surface, the
+element is read as that of GML and written as such. `onReport` is told of it, and
+of anything that its schema adds there, which is left out.
+
 ## Versions
 
 `parseGml` reads a document as the version that `detectGmlVersion` gives; the
@@ -122,8 +150,8 @@ differences:
 
 ## What is not read
 
-- Geometries that other schemas add, such as `<aixm:ElevatedPoint>`. They are kept
-  as features or XML.
+- Geometries that other schemas add, unless `geometryElements` has them. They are
+  kept as features or XML.
 - Collections whose members are in an element of another name than
   `featureMember`, `featureMembers`, `member`, `cityObjectMember` or
   `hasMember`. The whole element is kept as a property.

@@ -15,7 +15,7 @@ import type {
   GmlDocumentContent,
   GmlFeature,
   GmlFeatureCollection,
-  GmlGeometry,
+  GmlGeometryContent,
   GmlProperty,
   GmlVersion,
 } from "../../types.js";
@@ -75,14 +75,23 @@ function writeWith<T, V extends GmlVersion>(
 }
 
 function writeGeometry<V extends GmlVersion>(
-  geometry: GmlGeometry<V>,
+  { geometry, element }: Omit<GmlGeometryContent<V>, "kind">,
   context: Context<V>,
 ): XmlElement {
   const codec = geometryCodec(context.support, geometry.kind);
   if (codec === undefined) {
     throw new TypeError(`GML ${context.support.version} has no geometry "${geometry.kind}"`);
   }
-  return writeWith(codec, geometry, context);
+  const written = writeWith(codec, geometry, context);
+  if (element === undefined) {
+    return written;
+  }
+  const { name, namespace, attributes, properties = [] } = element;
+  return createElement(
+    context.namer.element(namespace, name),
+    { ...getAttributes(written), ...writeAttributes(attributes, context.namer) },
+    [...getChildren(written), ...properties.map((property) => writeProperty(property, context))],
+  );
 }
 
 function writeRaw(node: XmlNode, namer: Namer): XmlNode {
@@ -118,7 +127,7 @@ function writeProperty<V extends GmlVersion>(
       case "text":
         return property.text === "" ? [] : [createText(property.text)];
       case "geometry":
-        return [writeGeometry(property.geometry, context)];
+        return [writeGeometry(property, context)];
       case "features":
         return property.features.map((feature) => writeObject(feature, context));
       case "xml":
@@ -223,7 +232,7 @@ function writeContent<V extends GmlVersion>(
   context: Context<V>,
 ): XmlElement {
   return content.kind === "Geometry"
-    ? writeGeometry(content.geometry, context)
+    ? writeGeometry(content, context)
     : writeObject(content, context);
 }
 

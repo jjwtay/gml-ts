@@ -8,9 +8,8 @@ import type {
   GmlDocumentContent,
   GmlFeature,
   GmlFeatureCollection,
-  GmlGeometry,
+  GmlGeometryContent,
   GmlProperty,
-  GmlReadReport,
   GmlVersion,
   ParseGmlVersionOptions,
 } from "../../types.js";
@@ -24,22 +23,20 @@ import {
 } from "../namespaces.js";
 import { defaultReadOptions, xmlReadOptions } from "../read-options.js";
 import { type Codec, geometryCodec, type VersionSupport } from "../support.js";
+import { attributesOf, type Located, locateChildren, locateRoot, textOf } from "./element.js";
 import {
-  type Aliases,
-  attributesOf,
-  type Located,
-  locateChildren,
-  locateRoot,
-  textOf,
-} from "./element.js";
+  elementName,
+  type GeometryElements,
+  standsFor,
+  takeApart,
+  withGmlInside,
+} from "./geometry-elements.js";
 import { standalone, withScope } from "./raw.js";
 import type { Scope } from "./scope.js";
 
-interface Context<V extends GmlVersion> {
+interface Context<V extends GmlVersion> extends GeometryElements {
   readonly support: VersionSupport<V>;
-  readonly aliases: Aliases;
   readonly options: XmlReadOptions;
-  readonly onReport: (report: GmlReadReport) => void;
   /** Collects the prefixes of the names that were read. */
   readonly prefixes: Map<string, string>;
   /** Whether an element is a feature, for those that were looked at. */
@@ -64,10 +61,6 @@ export function baseScope(options: ParseGmlVersionOptions, gml: string): Scope {
 const OTHER_MEMBERS = new Set(["cityObjectMember", "featureMember", "hasMember", "member"]);
 
 const isBlank = (text: string): boolean => text.trim() === "";
-
-function elementName({ name, namespace }: Located): string {
-  return namespace === "" ? name : `{${namespace}}${name}`;
-}
 
 /** The name of an element as a part of the result, without its prefix. */
 function named<V extends GmlVersion>(located: Located, context: Context<V>) {
@@ -144,11 +137,41 @@ function unlessInvalid<T, V extends GmlVersion>(
   }
 }
 
-function geometryIn<V extends GmlVersion>(
+/** Whether an element is a geometry, of GML or going by the option `geometryElements`. */
+function isGeometry<V extends GmlVersion>(located: Located, context: Context<V>): boolean {
+  return located.namespace === context.support.namespace
+    ? geometryCodec(context.support, located.name) !== undefined
+    : standsFor(located, context) !== undefined;
+}
+
+/** Reads an element that is a geometry, with what another schema adds to it. */
+function readGeometry<V extends GmlVersion>(
   located: Located,
-  { support }: Context<V>,
-): Codec<GmlGeometry<V>> | undefined {
-  return located.namespace === support.namespace ? geometryCodec(support, located.name) : undefined;
+  context: Context<V>,
+): Omit<GmlGeometryContent<V>, "kind"> {
+  const { support, aliases } = context;
+  const kind = standsFor(located, context);
+  const codec = geometryCodec(support, kind ?? located.name);
+  if (codec === undefined) {
+    throw new TypeError(`GML ${support.version} has no geometry "${kind ?? located.name}"`);
+  }
+  if (kind === undefined) {
+    return { geometry: readWith(codec, withGmlInside(located, context), context) };
+  }
+  const { geometry, added, isAdded } = takeApart(located, kind, context);
+  const attributes = Object.entries(attributesOf(located, aliases)).filter(([name]) =>
+    isAdded(name),
+  );
+  return {
+    geometry: readWith(codec, withGmlInside(geometry, context), context),
+    element: {
+      ...named(located, context),
+      ...others(Object.fromEntries(attributes)),
+      ...(added.length === 0
+        ? {}
+        : { properties: added.map((child) => readProperty(child, context)) }),
+    },
+  };
 }
 
 /** What a property has in it: one geometry, only features, or anything else. */
@@ -161,20 +184,24 @@ function contentKind<V extends GmlVersion>(
   if (first === undefined || !isBlank(textOf(property.element))) {
     return "other";
   }
-  if (children.length === 1 && geometryIn(first, context) !== undefined) {
+  if (children.length === 1 && isGeometry(first, context)) {
     return "geometry";
   }
   return children.every((child) => isFeature(child, context)) ? "features" : "other";
 }
 
 /**
- * Whether an element in a property is a feature: one that is not of GML and has
+ * Whether an element in a property is a feature: one that is no geometry, not of GML and has
  * an id, or a property with a geometry or a feature. The surfaces of a building in
  * CityGML often have no id, and its solid has links to the polygons in them.
  */
 function isFeature<V extends GmlVersion>(located: Located, context: Context<V>): boolean {
   const { element, namespace } = located;
-  if (namespace === GML_NAMESPACE || namespace === GML32_NAMESPACE) {
+  if (
+    namespace === GML_NAMESPACE ||
+    namespace === GML32_NAMESPACE ||
+    standsFor(located, context) !== undefined
+  ) {
     return false;
   }
   const known = context.features.get(element);
@@ -211,11 +238,10 @@ function readProperty<V extends GmlVersion>(located: Located, context: Context<V
       features: children.map((child) => readFeature(child, context)),
     };
   }
-  const codec = kind === "geometry" ? geometryIn(first, context) : undefined;
-  if (codec !== undefined) {
-    const geometry = unlessInvalid(first, context, () => readWith(codec, first, context));
+  if (kind === "geometry") {
+    const geometry = unlessInvalid(first, context, () => readGeometry(first, context));
     if (geometry !== undefined) {
-      return { kind: "geometry", ...base, geometry };
+      return { kind, ...base, ...geometry };
     }
   }
   const content = getChildren(element).filter(
@@ -358,10 +384,9 @@ function readObject<V extends GmlVersion>(
 }
 
 function readContent<V extends GmlVersion>(root: Located, context: Context<V>): GmlContent<V> {
-  const codec = geometryIn(root, context);
-  return codec === undefined
-    ? readObject(root, context)
-    : { kind: "Geometry", geometry: readWith(codec, root, context) };
+  return isGeometry(root, context)
+    ? { kind: "Geometry", ...readGeometry(root, context) }
+    : readObject(root, context);
 }
 
 /**
@@ -387,7 +412,9 @@ export function readXml<V extends GmlVersion>(
   );
   const context: Context<V> = {
     support,
+    namespace: support.namespace,
     aliases,
+    geometryElements: options.geometryElements ?? {},
     options: xmlReadOptions(options),
     onReport: options.onReport ?? (() => {}),
     prefixes: new Map(),

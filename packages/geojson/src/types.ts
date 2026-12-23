@@ -45,6 +45,15 @@ export interface ToGeoJsonOptions {
    */
   readonly geometry?: string;
   /**
+   * Where the geometry of the GeoJSON feature is looked for. `"nested"` takes that
+   * of a feature in a property when the feature has none itself, as in AIXM,
+   * where it is in a time slice. The first in the order of the document is used,
+   * whatever time it is for. With `geometry` it is the first with that name.
+   *
+   * @defaultValue `"own"`: only the properties of the feature itself.
+   */
+  readonly geometrySearch?: "own" | "nested";
+  /**
    * The property with the name of the feature element. With `false` there is none.
    *
    * @defaultValue `"@type"`
