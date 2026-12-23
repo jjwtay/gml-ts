@@ -6,6 +6,9 @@ import * as gml31 from "../src/gml31.js";
 import * as gml32 from "../src/gml32.js";
 import type { GmlVersion } from "../src/index.js";
 
+const metadata = (namespace: string) =>
+  `<gml:GenericMetaData xmlns:gml="${namespace}">a<b/>c</gml:GenericMetaData>`;
+
 describe("the entry point of each version", () => {
   it("parses and builds GML 2", () => {
     const xml =
@@ -36,6 +39,16 @@ describe("the entry point of each version", () => {
     expect(point).toEqual({ kind: "Point", id: "p1", pos: { value: [52.5, 13.4] } });
     const built = gml32.buildPoint(point, fastXmlParserAdapter);
     expect(gml32.parsePoint(built, fastXmlParserAdapter)).toEqual(point);
+  });
+
+  it("keeps the text of generic metadata: in its place in GML 3.2, and first in GML 3.1", () => {
+    const in32 = metadata("http://www.opengis.net/gml/3.2");
+    const parsed32 = gml32.parseGenericMetaData(in32, fastXmlParserAdapter);
+    expect(gml32.buildGenericMetaData(parsed32, fastXmlParserAdapter)).toContain(">a<b/>c</");
+    const in31 = metadata("http://www.opengis.net/gml");
+    const parsed31 = gml31.parseGenericMetaData(in31, fastXmlParserAdapter);
+    expect(parsed31.value).toBe("ac");
+    expect(gml31.buildGenericMetaData(parsed31, fastXmlParserAdapter)).toContain(">ac<b/></");
   });
 
   it("does not read an element in the namespace of another version", () => {

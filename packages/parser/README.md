@@ -101,7 +101,10 @@ that is not in the result.
 
 The numbers stay as they are in the document. `parseCoordinates` reads the text of
 a `<gml:coordinates>`, `parsePosList` groups the numbers of a `<gml:posList>`,
-and `parseSrsName` tells which coordinate is first.
+and `parseSrsName` tells which coordinate is first. It knows the reference systems
+in common use. For any other the `axisOrder` is `undefined`. A name of a horizontal and a
+vertical system together, such as `urn:ogc:def:crs,crs:EPSG::25832,crs:EPSG::5783`,
+goes by the horizontal one.
 
 ## Round trips
 
@@ -110,6 +113,8 @@ differences:
 
 - White space, comments and prefixes are not kept. `document.namespaces` has the
   prefixes of the features.
+- A collection of WFS 2.0 has its bounds in `<wfs:boundedBy>`, as its schema says,
+  also when it had `<gml:boundedBy>`.
 - The `fid` of a feature is written as `gml:id` in GML 3.
 - What `onReport` was told of is not there.
 - An `xsi:schemaLocation` on a document that is one geometry is not kept.

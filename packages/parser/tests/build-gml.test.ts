@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import * as gml32 from "../src/gml32.js";
 import { buildGml, type Gml32Document, type GmlReadReport, parseGml } from "../src/index.js";
 import { contentOf } from "./content.js";
-import { GEOMETRY_31, ROAD_2, ROADS_32 } from "./documents.js";
+import { BOUNDED_WFS_20, GEOMETRY_31, ROAD_2, ROADS_32 } from "./documents.js";
 
 const FIXTURES = new URL("./fixtures/openlayers/", import.meta.url);
 const files = readdirSync(FIXTURES).filter((file) => file.endsWith(".xml"));
@@ -19,6 +19,7 @@ const feature = (name: string, namespace: string): Gml32Document => ({
 describe("buildGml", () => {
   it.each([
     ["GML 3.2", ROADS_32],
+    ["WFS 2.0 with bounds", BOUNDED_WFS_20],
     ["GML 2", ROAD_2],
     ["a geometry", GEOMETRY_31],
   ])("writes what parseGml read of %s", (_, xml) => {
@@ -39,6 +40,12 @@ describe("buildGml", () => {
     const source = document.version === "2" ? xml : xml.replaceAll(" fid=", " gml:id=");
     const expected = contentOf(source).filter((part) => !part.includes("srsDimensions="));
     expect(contentOf(buildGml(document, adapter))).toEqual(expected);
+  });
+
+  it("writes the bounds of a WFS 2.0 collection in the namespace of WFS", () => {
+    const built = buildGml(parseGml(BOUNDED_WFS_20, adapter), adapter);
+    expect(contentOf(built)).toEqual(contentOf(BOUNDED_WFS_20));
+    expect(built).toContain("<wfs:boundedBy><gml:Envelope ");
   });
 
   it("declares each namespace once, at the root", () => {

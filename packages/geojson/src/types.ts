@@ -67,7 +67,9 @@ export interface ToGeoJsonOptions {
   readonly srsName?: string;
   /**
    * The order of the coordinates: `"xy"` has the longitude or easting first.
-   * `"auto"` goes by the `srsName`; see `parseSrsName` of `@gml-ts/parser`.
+   * `"auto"` goes by the `srsName`; see `parseSrsName` of `@gml-ts/parser`. A
+   * geometry in a system whose order that does not know is an error. One without
+   * a `srsName` is taken as `"xy"`.
    *
    * @defaultValue `"auto"`
    */
@@ -145,6 +147,14 @@ export interface FromGeoJsonOptions<Version extends GmlVersion = "3.2"> {
    * `"urn:ogc:def:crs:EPSG::4326"`, or `4979` for positions with a height.
    */
   readonly srsName?: string;
+  /**
+   * The order to write the coordinates in: `"xy"` has the longitude or easting
+   * first. `"auto"` goes by the `srsName`, and throws for a system whose order
+   * `parseSrsName` of `@gml-ts/parser` does not know.
+   *
+   * @defaultValue `"auto"`
+   */
+  readonly axisOrder?: "auto" | "xy" | "yx";
   /**
    * Converts the longitude and latitude to `srsName`, and gives the easting
    * first. A reference system other than WGS 84 and those close to it needs it.

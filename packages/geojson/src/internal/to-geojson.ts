@@ -13,20 +13,24 @@ import type { Feature, FeatureCollection, Geometry } from "geojson";
 import type { GmlProperties, ToGeoJsonOptions, ToGeoJsonReport } from "../types.js";
 import { geometryConverter } from "./to/geometry.js";
 import { geometryFinder } from "./to/index-geometries.js";
-import { projection } from "./to/positions.js";
+import { type Bounds, projection } from "./to/positions.js";
 import { propertiesOf } from "./to/properties.js";
 
 type GeoJsonFeature = Feature<Geometry | null, GmlProperties>;
 
-function boundsSrsName(boundedBy: GmlBoundedBy | undefined): string | undefined {
+/** What `boundedBy` says, with the reference system of `outer` where it has none. */
+function boundsOf(boundedBy: GmlBoundedBy | undefined, outer: Bounds): Bounds {
   if (boundedBy === undefined) {
-    return undefined;
+    return outer;
   }
-  return "Box" in boundedBy
-    ? boundedBy.Box?.srsName
-    : "Envelope" in boundedBy
-      ? boundedBy.Envelope?.srsName
-      : undefined;
+  const box = "Box" in boundedBy ? boundedBy.Box : undefined;
+  const envelope = "Envelope" in boundedBy ? boundedBy.Envelope : undefined;
+  if (envelope === undefined) {
+    return { ...outer, srsName: box?.srsName ?? outer.srsName };
+  }
+  const { srsName = outer.srsName, srsDimension, lowerCorner } = envelope;
+  const dimension = srsDimension ?? lowerCorner?.value.length;
+  return { srsName, dimension: dimension ?? outer.dimension };
 }
 
 /**
@@ -81,11 +85,11 @@ export function toGeoJson(
 
   function geometryOf(
     geometry: GmlGeometry,
-    srsName: string | undefined,
+    bounds: Bounds,
     source: Omit<ToGeoJsonReport, "error">,
   ): Geometry | undefined {
     try {
-      return convert(geometry, srsName);
+      return convert(geometry, bounds);
     } catch (error) {
       if (errors !== "report" || !(error instanceof CoordinatesError)) {
         throw error;
@@ -95,15 +99,15 @@ export function toGeoJson(
     }
   }
 
-  function featureOf(feature: GmlFeature, outer: string | undefined): GeoJsonFeature {
-    const srsName = boundsSrsName(feature.boundedBy) ?? outer;
+  function featureOf(feature: GmlFeature, outer: Bounds): GeoJsonFeature {
+    const bounds = boundsOf(feature.boundedBy, outer);
     const main = feature.properties.find(
       (property): property is GmlGeometryProperty =>
         property.kind === "geometry" &&
         (options.geometry === undefined || property.name === options.geometry),
     );
     const value = (property: GmlGeometryProperty, owner: GmlFeature) =>
-      geometryOf(property.geometry, boundsSrsName(owner.boundedBy) ?? srsName, {
+      geometryOf(property.geometry, boundsOf(owner.boundedBy, bounds), {
         feature: owner,
         property,
       });
@@ -115,10 +119,7 @@ export function toGeoJson(
     };
   }
 
-  function featuresIn(
-    content: GmlContent | GmlFeatureReference,
-    outer: string | undefined,
-  ): GeoJsonFeature[] {
+  function featuresIn(content: GmlContent | GmlFeatureReference, outer: Bounds): GeoJsonFeature[] {
     switch (content.kind) {
       case "Geometry": {
         const geometry = geometryOf(content.geometry, outer, {}) ?? null;
@@ -127,13 +128,14 @@ export function toGeoJson(
       case "Feature":
         return [featureOf(content, outer)];
       case "FeatureCollection": {
-        const srsName = boundsSrsName(content.boundedBy) ?? outer;
-        return content.members.flatMap((member) => featuresIn(member, srsName));
+        const bounds = boundsOf(content.boundedBy, outer);
+        return content.members.flatMap((member) => featuresIn(member, bounds));
       }
       case "FeatureReference":
         return [];
     }
   }
 
-  return { type: "FeatureCollection", features: featuresIn(document.content, options.srsName) };
+  const outer: Bounds = { srsName: options.srsName, dimension: undefined };
+  return { type: "FeatureCollection", features: featuresIn(document.content, outer) };
 }

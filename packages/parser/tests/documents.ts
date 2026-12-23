@@ -20,3 +20,9 @@ export const ROAD_2 = `<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/
 
 export const GEOMETRY_31 =
   '<gml:Point xmlns:gml="http://www.opengis.net/gml"><gml:pos>1 2</gml:pos></gml:Point>';
+
+/** WFS 2.0 has a `boundedBy` of its own. */
+export const BOUNDED_WFS_20 = `<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:app="urn:app" numberMatched="1" numberReturned="1">
+  <wfs:boundedBy><gml:Envelope srsName="urn:ogc:def:crs:EPSG::4326"><gml:lowerCorner>50 8</gml:lowerCorner><gml:upperCorner>51 9</gml:upperCorner></gml:Envelope></wfs:boundedBy>
+  <wfs:member><app:Road gml:id="r1"><app:at><gml:Point gml:id="p1"><gml:pos>50 8</gml:pos></gml:Point></app:at></app:Road></wfs:member>
+</wfs:FeatureCollection>`;

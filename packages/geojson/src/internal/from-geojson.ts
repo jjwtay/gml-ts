@@ -21,7 +21,7 @@ import {
 } from "./from/geometry.js";
 import { idGiver, xmlName } from "./from/names.js";
 import { type PropertyContext, writeProperty } from "./from/properties.js";
-import { isLikeWgs84 } from "./reference-systems.js";
+import { isLikeWgs84, unknownOrder } from "./reference-systems.js";
 
 const GML = "http://www.opengis.net/gml";
 
@@ -68,7 +68,7 @@ function convert<V extends GmlVersion>(
   options: FromGeoJsonOptions<V>,
 ): GmlDocumentContent<V> {
   const { version, gml, write } = target;
-  const { namespace = "", prefix, typeName = "@type", reproject } = options;
+  const { namespace = "", prefix, typeName = "@type", reproject, axisOrder = "auto" } = options;
   if (options.srsName !== undefined && !isLikeWgs84(options.srsName) && reproject === undefined) {
     throw new TypeError(
       `"${options.srsName}" does not have the coordinates of GeoJSON: give the option reproject`,
@@ -83,13 +83,16 @@ function convert<V extends GmlVersion>(
 
   function writeGeometry(geometry: Geometry, owner: string) {
     const srsName = srsNameOf(geometry);
-    const isYx = parseSrsName(srsName)?.axisOrder === "yx";
+    const order = axisOrder === "auto" ? parseSrsName(srsName)?.axisOrder : axisOrder;
+    if (order === undefined) {
+      throw new TypeError(unknownOrder(srsName));
+    }
     const context: GeometryContext = {
       nextId: () => uniqueId(`${owner}.geometry`),
       project(position: Position) {
         const [x = Number.NaN, y = Number.NaN, ...rest] =
           reproject?.(position, srsName) ?? position;
-        return isYx ? [y, x, ...rest] : [x, y, ...rest];
+        return order === "yx" ? [y, x, ...rest] : [x, y, ...rest];
       },
     };
     return write(geometry, srsName, context);
@@ -181,7 +184,7 @@ function convert<V extends GmlVersion>(
  * @param geojson - A feature collection, a feature or a geometry.
  * @param options - The version, and the names of the features; see {@link FromGeoJsonOptions}.
  * @returns The document.
- * @throws A `TypeError` when `srsName` needs `reproject`, and `CoordinatesError`
+ * @throws A `TypeError` when `srsName` needs `reproject` or `axisOrder`, and `CoordinatesError`
  * of `@gml-ts/parser` when coordinates are not finite numbers.
  *
  * @example

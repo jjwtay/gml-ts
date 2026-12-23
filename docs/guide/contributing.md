@@ -16,12 +16,14 @@ npm run typecheck   # tsc --noEmit for every package and the scripts
 npm run lint        # oxlint, zero warnings
 npm run format      # oxfmt
 npm run build       # tsc -> packages/*/dist
+npm run smoke       # uses the built packages in plain Node.js
 npm run docs:build  # this site, into docs/.vitepress/dist
 npm run check       # all of the above, as CI runs them
 ```
 
 `.github/workflows/ci.yml` runs `npm run check` on every pull request and on
-every push to `main`.
+every push to `main`. The tools need Node.js 24 and the packages only 20, so it
+also builds the packages and runs `npm run smoke` in Node.js 20.
 
 ## Generated code
 

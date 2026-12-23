@@ -166,12 +166,32 @@ function writeMembers<V extends GmlVersion>(
   ];
 }
 
+/** Writes the bounds of `object`, which WFS 2.0 has in its own namespace. */
+function writeBounds<V extends GmlVersion>(
+  { namespace, boundedBy }: GmlFeature<V> | GmlFeatureCollection<V>,
+  context: Context<V>,
+): XmlElement[] {
+  if (boundedBy === undefined) {
+    return [];
+  }
+  const written = writeWith(context.support.boundedBy, boundedBy, context);
+  return [
+    namespace === WFS20_NAMESPACE
+      ? createElement(
+          context.namer.element(namespace, "boundedBy"),
+          getAttributes(written),
+          getChildren(written),
+        )
+      : written,
+  ];
+}
+
 function writeObject<V extends GmlVersion>(
   object: GmlFeature<V> | GmlFeatureCollection<V>,
   context: Context<V>,
 ): XmlElement {
   const { namer, support } = context;
-  const { id, boundedBy } = object;
+  const { id } = object;
   const idName = support.version === "2" ? "fid" : `{${support.namespace}}id`;
   const properties = object.properties ?? [];
   const isGml = ({ name, namespace }: GmlProperty<V>): boolean =>
@@ -190,7 +210,7 @@ function writeObject<V extends GmlVersion>(
     },
     [
       ...properties.slice(0, split).map(write),
-      ...(boundedBy === undefined ? [] : [writeWith(support.boundedBy, boundedBy, context)]),
+      ...writeBounds(object, context),
       ...rest.filter((property) => !isLast(property)).map(write),
       ...(object.kind === "FeatureCollection" ? writeMembers(object, context) : []),
       ...rest.filter(isLast).map(write),

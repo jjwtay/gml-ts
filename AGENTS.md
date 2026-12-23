@@ -84,6 +84,24 @@ Every feature, bug fix, or refactor **must** follow the **Red-Green-Refactor** c
 - **Immutability:** Prefer `readonly` properties, `as const`, and pure functions where practical.
 - **Dependency Hygiene:** Keep shared tooling (`oxlint`, `oxfmt`, TypeScript, test runner) in the root `package.json`, and do not add runtime dependencies to `packages/*/package.json` unless explicitly requested.
 
+## Reviewing xmlez Issues
+
+This project depends on [xmlez](https://github.com/jjwtay/xmlez) (`@xmlez/*`): the code generators and the XML adapters. Every xmlez issue needs our sign-off before its maintainers commit to the work and the changes. Review each one as follows.
+
+**First, find out whether the issue affects us.** Check the generated types and parsers, the scripts in `scripts/generate/`, the packages that import `@xmlez/*`, and what our own users see.
+
+1. **It affects us:** test the suggestion against this library.
+   - Confirm that it fixes the problem here: reproduce the problem, apply the suggestion, regenerate where it applies, and run the checks of the [Definition of Done](#definition-of-done-completion-gate).
+   - Suggest improvements from the point of view of this library.
+2. **It does not affect us:** act as a critical reviewer. Determine whether the plan is sound, safe and helpful, and say why.
+
+**General stance, in both cases:**
+
+- **Options Over Hard Coding:** Prefer an option to hard-coded behavior when possible.
+- **No Forced Updates Downstream:** Prefer changes that do not require our downstream users to update their code when possible.
+
+In the review, say which of the two cases it is, what was tested and with what result, and whether we sign off. Do not claim a test that was not run.
+
 ## Documentation
 
 The documentation site in `docs/` (VitePress) is published to GitHub Pages by `.github/workflows/docs.yml`. Its API reference is generated from the source, so keep the documentation in the code:
@@ -135,6 +153,9 @@ npm run typecheck
 
 # Build all packages in packages/*
 npm run build
+
+# Use the built packages in plain Node.js, as CI does in the oldest supported version
+npm run smoke
 
 # Preview the documentation site while editing
 npm run docs:dev

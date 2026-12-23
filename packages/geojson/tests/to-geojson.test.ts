@@ -41,11 +41,24 @@ const COUNTERCLOCKWISE = [
 const pointIn = (srsName: string, pos = "52.5 13.4") =>
   `<gml:Point srsName="${srsName}"><gml:pos>${pos}</gml:pos></gml:Point>`;
 
+const envelope = (attributes: string, lower: string, upper: string) =>
+  `<gml:Envelope${attributes}><gml:lowerCorner>${lower}</gml:lowerCorner><gml:upperCorner>${upper}</gml:upperCorner></gml:Envelope>`;
+
+const tenth = ([x = 0, y = 0]: readonly number[]) => [x / 10, y / 10];
+
 const curve = (segments: string) =>
   `<gml:Curve><gml:segments>${segments}</gml:segments></gml:Curve>`;
 
 const lineOfThree = (attributes: string, inner = "") =>
   `<gml:LineString${attributes}><gml:posList${inner}>1 2 3 4 5 6</gml:posList></gml:LineString>`;
+
+const lineString = (positions: string) =>
+  `<gml:LineString><gml:posList>${positions}</gml:posList></gml:LineString>`;
+
+/** The GeoJSON of a line in a collection with `bounds`. */
+const lineIn = (bounds: string, line = lineOfThree("")) =>
+  toGeoJson(road(`<app:line>${line}</app:line>`, `<gml:boundedBy>${bounds}</gml:boundedBy>`))
+    .features[0]?.geometry;
 
 const segment = (positions: string) =>
   `<gml:LineStringSegment><gml:posList>${positions}</gml:posList></gml:LineStringSegment>`;
@@ -158,6 +171,16 @@ describe("the coordinates of toGeoJson", () => {
     expect(toGeoJson(road(at), { srsName: URN }).features[0]?.geometry).toEqual(expected);
   });
 
+  it("use the bounds that a collection of WFS 2.0 has in the namespace of WFS", () => {
+    const xml = `<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0" xmlns:gml="${GML}" xmlns:app="urn:app">
+      <wfs:boundedBy>${envelope(` srsName="${URN}"`, "50 8", "51 9")}</wfs:boundedBy>
+      <wfs:member><app:Road><app:at><gml:Point><gml:pos>50 8</gml:pos></gml:Point></app:at></app:Road></wfs:member></wfs:FeatureCollection>`;
+    expect(toGeoJson(parse(xml)).features[0]?.geometry).toEqual({
+      type: "Point",
+      coordinates: [8, 50],
+    });
+  });
+
   it("need a function for other reference systems", () => {
     const utm = pointIn("urn:ogc:def:crs:EPSG::25832", "500000 5800000");
     expect(() => geometry(utm)).toThrow(/EPSG::25832.*reproject/);
@@ -169,6 +192,34 @@ describe("the coordinates of toGeoJson", () => {
       type: "Point",
       coordinates: [500000, 5800000],
     });
+  });
+
+  it.each(["urn:ogc:def:crs:EPSG::20004", "urn:example:grid"])(
+    "need the order of the axes of %s, which is not known",
+    (srsName) => {
+      const point = pointIn(srsName, "60 30");
+      expect(() => geometry(point, { reproject: tenth })).toThrow(CoordinatesError);
+      expect(() => geometry(point, { reproject: tenth })).toThrow(/axisOrder/);
+      expect(() => geometry(point, { reproject: false })).toThrow(srsName);
+      expect(geometry(point, { reproject: tenth, axisOrder: "yx" })).toEqual({
+        type: "Point",
+        coordinates: [3, 6],
+      });
+      expect(geometry(point, { reproject: false, axisOrder: "xy" })).toEqual({
+        type: "Point",
+        coordinates: [60, 30],
+      });
+    },
+  );
+
+  it("report an order that is not known, and keep the other features", () => {
+    const reports: ToGeoJsonReport[] = [];
+    const { features } = toGeoJson(
+      road(`<app:at>${pointIn("urn:ogc:def:crs:EPSG::20004")}</app:at>`),
+      { reproject: false, errors: "report", onReport: (report) => reports.push(report) },
+    );
+    expect(features).toMatchObject([{ id: "r1", geometry: null }]);
+    expect(reports[0]?.error.message).toMatch(/axisOrder/);
   });
 
   it("are checked when there is no reference system", () => {
@@ -242,6 +293,86 @@ describe("the geometries of toGeoJson", () => {
     };
     expect(geometry(lineOfThree(' srsDimension="3"'))).toEqual(expected);
     expect(geometry(lineOfThree("", ' srsDimension="3"'))).toEqual(expected);
+  });
+
+  it.each(["urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773", "urn:ogc:def:crs:EPSG::4979"])(
+    "have positions of three numbers, with the latitude first, in %s",
+    (srsName) => {
+      expect(geometry(lineOfThree(` srsName="${srsName}"`))).toEqual({
+        type: "LineString",
+        coordinates: [
+          [2, 1, 3],
+          [5, 4, 6],
+        ],
+      });
+    },
+  );
+
+  it.each([
+    "urn:ogc:def:crs,crs:EPSG::25832,crs:EPSG::5783",
+    "urn:ogc:def:crs:EPSG::7415",
+    "EPSG:5555",
+  ])("have positions of three numbers in %s, a system with a height", (srsName) => {
+    const line = lineOfThree(` srsName="${srsName}"`);
+    expect(() => geometry(line)).toThrow(/reproject/);
+    expect(geometry(line, { reproject: false })).toEqual({
+      type: "LineString",
+      coordinates: [
+        [1, 2, 3],
+        [4, 5, 6],
+      ],
+    });
+  });
+
+  describe("with bounds that tell how many numbers a position has", () => {
+    const ofThree = {
+      type: "LineString",
+      coordinates: [
+        [1, 2, 3],
+        [4, 5, 6],
+      ],
+    };
+    const ofTwo = {
+      type: "LineString",
+      coordinates: [
+        [1, 2],
+        [3, 4],
+        [5, 6],
+      ],
+    };
+    const high = envelope(' srsName="EPSG:4326" srsDimension="3"', "0 0 0", "9 9 9");
+
+    it("have as many, by the srsDimension or the corners", () => {
+      expect(lineIn(high)).toEqual(ofThree);
+      expect(lineIn(envelope("", "0 0 0", "9 9 9"))).toEqual(ofThree);
+      expect(lineIn(envelope("", "0 0", "9 9"))).toEqual(ofTwo);
+    });
+
+    it("have the dimension that is on the geometry", () => {
+      expect(lineIn(high, lineOfThree(' srsDimension="2"'))).toEqual(ofTwo);
+    });
+
+    it("do not go by bounds in another reference system", () => {
+      expect(lineIn(high, lineOfThree(' srsName="CRS:84"'))).toEqual(ofTwo);
+      expect(lineIn(high, lineOfThree(' srsName="EPSG:4326"'))).toEqual(ofThree);
+    });
+
+    it("do not go by bounds that the numbers do not fit", () => {
+      expect(lineIn(envelope("", "0", "9"))).toEqual(ofTwo);
+      expect(lineIn(high, lineString("1 2 3 4"))).toMatchObject({
+        coordinates: [
+          [1, 2],
+          [3, 4],
+        ],
+      });
+      expect(lineIn(envelope("", "0 0", "9 9"), lineString("1 2 3 4 5 6 7 8 9"))).toMatchObject({
+        coordinates: [
+          [1, 2, 3],
+          [4, 5, 6],
+          [7, 8, 9],
+        ],
+      });
+    });
   });
 
   it("have rings in the direction of GeoJSON", () => {
@@ -320,6 +451,12 @@ describe("the geometries of toGeoJson", () => {
         [3, 3],
       ],
     });
+  });
+
+  it("can be curves of very many positions", () => {
+    const positions = Array.from({ length: 200_000 }, (_, index) => `${index % 90} 1`).join(" ");
+    const line = geometry(curve(segment(positions)));
+    expect(line?.type === "LineString" && line.coordinates.length).toBe(200_000);
   });
 
   it("have arcs as lines", () => {

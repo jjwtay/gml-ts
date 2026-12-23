@@ -4,7 +4,7 @@ import type { Position as GeoJsonPosition, Geometry } from "geojson";
 
 import { closed, counterclockwise, MIN_RING } from "../ring.js";
 import { arcLine } from "./arcs.js";
-import { inherit, type Inherited, positionsOf, type Project } from "./positions.js";
+import { type Bounds, inherit, type Inherited, positionsOf, type Project } from "./positions.js";
 import { heldBy, listOf, type Shape } from "./shape.js";
 
 type Ring = GeoJsonPosition[];
@@ -20,7 +20,8 @@ export interface GeometryOptions {
   readonly arcSegments: number;
 }
 
-export type ConvertGeometry = (geometry: GmlGeometry, srsName: string | undefined) => Geometry;
+/** Converts a geometry that is in `bounds`. */
+export type ConvertGeometry = (geometry: GmlGeometry, bounds: Bounds) => Geometry;
 
 /** Geometries in others at most. More are a link that comes back to where it is. */
 const MAX_DEPTH = 64;
@@ -36,7 +37,10 @@ function join(lines: readonly (readonly Position[])[]): Position[] {
     const last = joined.at(-1);
     const [first] = line;
     const isSame = last !== undefined && first?.every((value, index) => value === last[index]);
-    joined.push(...(isSame ? line.slice(1) : line));
+    // Not `push(...line)`: a line can have more positions than a call can have arguments.
+    for (const position of isSame ? line.slice(1) : line) {
+      joined.push(position);
+    }
   }
   return joined;
 }
@@ -278,5 +282,6 @@ export function geometryConverter({
     }
   }
 
-  return (geometry, srsName) => convert(geometry, { srsName, dimension: undefined, depth: 0 });
+  return (geometry, bounds) =>
+    convert(geometry, { srsName: bounds.srsName, dimension: undefined, bounds, depth: 0 });
 }
