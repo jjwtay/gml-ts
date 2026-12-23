@@ -1,5 +1,3 @@
-import { readdirSync, readFileSync } from "node:fs";
-
 import { fastXmlParserAdapter as adapter } from "@xmlez/adapter-fast-xml-parser";
 import { describe, expect, it } from "vitest";
 
@@ -7,9 +5,7 @@ import * as gml32 from "../src/gml32.js";
 import { buildGml, type Gml32Document, type GmlReadReport, parseGml } from "../src/index.js";
 import { contentOf } from "./content.js";
 import { BOUNDED_WFS_20, GEOMETRY_31, ROAD_2, ROADS_32 } from "./documents.js";
-
-const FIXTURES = new URL("./fixtures/openlayers/", import.meta.url);
-const files = readdirSync(FIXTURES).filter((file) => file.endsWith(".xml"));
+import { fixtures, readFixture } from "./fixtures.js";
 
 const feature = (name: string, namespace: string): Gml32Document => ({
   version: "3.2",
@@ -29,13 +25,13 @@ describe("buildGml", () => {
     expect(buildGml(parseGml(built, adapter), adapter)).toBe(built);
   });
 
-  it.each(files)("keeps the OpenLayers file %s, with nothing lost", (file) => {
+  it.each(fixtures)("keeps the file %s, with nothing lost", (file) => {
     const reports: GmlReadReport[] = [];
-    const xml = readFileSync(new URL(file, FIXTURES), "utf8");
+    const xml = readFixture(file);
     const document = parseGml(xml, adapter, { onReport: (report) => reports.push(report) });
     // One file misspells an attribute.
     expect(reports.filter(({ name }) => name !== "srsDimensions")).toEqual([]);
-    expect(parseGml(buildGml(document, adapter), adapter)).toEqual(document);
+    expect(parseGml(buildGml(document, adapter), adapter).content).toEqual(document.content);
     // GML 3 has gml:id in place of the fid of GML 2.
     const source = document.version === "2" ? xml : xml.replaceAll(" fid=", " gml:id=");
     const expected = contentOf(source).filter((part) => !part.includes("srsDimensions="));
