@@ -9,7 +9,7 @@ import {
 import type { Position as GeoJsonPosition } from "geojson";
 
 import type { ToGeoJsonOptions } from "../../types.js";
-import { dimensionOf, isLikeWgs84 } from "../reference-systems.js";
+import { dimensionOf, isLikeWgs84, unknownOrder } from "../reference-systems.js";
 import { heldBy, listOf, type Shape } from "./shape.js";
 
 /** What the bounds of a feature or collection say about the geometries in it. */
@@ -108,17 +108,38 @@ export function positionsOf(
 /** The largest latitude. Programs round one at the pole to a little more. */
 const MAX_LATITUDE = 90.01;
 
+/**
+ * The order of the axes of `srsName`, which can be unknown. Without a reference
+ * system it is that of GeoJSON.
+ */
+function axisOrderOf(srsName: string | undefined): "xy" | "yx" | undefined {
+  return srsName === undefined ? "xy" : parseSrsName(srsName)?.axisOrder;
+}
+
 /** The conversion of positions that the options ask for. */
 export function projection({ axisOrder = "auto", reproject }: ToGeoJsonOptions): Project {
+  // The same few names come with every position.
+  const orders = new Map<string | undefined, "xy" | "yx" | undefined>();
+  function orderOf(srsName: string | undefined): "xy" | "yx" | undefined {
+    if (axisOrder !== "auto") {
+      return axisOrder;
+    }
+    if (!orders.has(srsName)) {
+      orders.set(srsName, axisOrderOf(srsName));
+    }
+    return orders.get(srsName);
+  }
   return (position, srsName) => {
-    const known = srsName === undefined ? undefined : parseSrsName(srsName)?.axisOrder;
-    const order = axisOrder === "auto" ? (known ?? "xy") : axisOrder;
+    const order = orderOf(srsName);
     const [first = 0, second = 0, ...rest] = position;
     const xy = order === "yx" ? [second, first, ...rest] : [first, second, ...rest];
     if (reproject === undefined && srsName !== undefined && !isLikeWgs84(srsName)) {
       throw new CoordinatesError(
         `"${srsName}" does not have the coordinates of GeoJSON: give the option reproject`,
       );
+    }
+    if (order === undefined) {
+      throw new CoordinatesError(unknownOrder(srsName));
     }
     const [x = Number.NaN, y = Number.NaN, z] = reproject ? reproject(xy, srsName) : xy;
     const isOutside = reproject === undefined && (Math.abs(x) > 360 || Math.abs(y) > MAX_LATITUDE);

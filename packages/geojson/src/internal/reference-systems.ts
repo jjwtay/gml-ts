@@ -35,3 +35,8 @@ export function dimensionOf(srsName: string | undefined): number | undefined {
   const srs = srsName === undefined ? undefined : parseSrsName(srsName);
   return srs?.authority === "EPSG" && WITH_HEIGHT.has(srs.code) ? 3 : undefined;
 }
+
+/** What is wrong when the order of the axes of `srsName` is not known. */
+export function unknownOrder(srsName: string | undefined): string {
+  return `the order of the axes of "${srsName ?? ""}" is not known: give the option axisOrder`;
+}

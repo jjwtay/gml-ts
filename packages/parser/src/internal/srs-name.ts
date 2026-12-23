@@ -1,5 +1,5 @@
 /** The names of coordinate reference systems. */
-import { isNorthingFirst } from "./axis-order.js";
+import { axisOrderOf } from "./axis-order.js";
 
 /** What a `srsName` says. */
 export interface SrsName {
@@ -9,9 +9,9 @@ export interface SrsName {
   readonly code: string;
   /**
    * The order of the coordinates: `"xy"` has the longitude or easting first, and
-   * `"yx"` the latitude or northing.
+   * `"yx"` the latitude or northing. `undefined` when it is not known.
    */
-  readonly axisOrder: "xy" | "yx";
+  readonly axisOrder: "xy" | "yx" | undefined;
 }
 
 /** Names that have the axes in the order of the authority. */
@@ -36,9 +36,9 @@ const OLDER = [
  *
  * The EPSG has thousands of systems and this package no copy of its list. It
  * knows those from 4000 to 4999, where most geographic ones are, and the more
- * common ones elsewhere that have the northing first. Any other is taken as
- * `"xy"`, which is wrong for some: check the order of a system that is not in
- * common use.
+ * common ones elsewhere. The `axisOrder` of any other is `undefined`, and so is
+ * that of the systems of other authorities, except for `CRS84` and its like of
+ * the OGC.
  *
  * @param srsName - The `srsName` of a geometry.
  * @returns `undefined` for a name of another form.
@@ -62,6 +62,11 @@ export function parseSrsName(srsName: string): SrsName | undefined {
     return { authority: "OGC", code: `CRS${code}`, axisOrder: "xy" };
   }
   const upper = authority.toUpperCase();
-  const isYx = definition !== undefined && upper === "EPSG" && isNorthingFirst(Number(code));
-  return { authority: upper, code, axisOrder: isYx ? "yx" : "xy" };
+  const axisOrder =
+    definition === undefined || (upper === "OGC" && /^CRS\d/i.test(code))
+      ? "xy"
+      : upper === "EPSG"
+        ? axisOrderOf(Number(code))
+        : undefined;
+  return { authority: upper, code, axisOrder };
 }

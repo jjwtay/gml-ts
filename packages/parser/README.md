@@ -102,7 +102,7 @@ that is not in the result.
 The numbers stay as they are in the document. `parseCoordinates` reads the text of
 a `<gml:coordinates>`, `parsePosList` groups the numbers of a `<gml:posList>`,
 and `parseSrsName` tells which coordinate is first. It knows the reference systems
-in common use, and takes any other as having the easting first.
+in common use. For any other the `axisOrder` is `undefined`.
 
 ## Round trips
 

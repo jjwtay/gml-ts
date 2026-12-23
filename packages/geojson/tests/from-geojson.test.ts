@@ -61,6 +61,25 @@ describe("fromGeoJson", () => {
     expect(buildGml(projected, adapter)).toContain("<gml:pos>525 134<");
   });
 
+  it("needs the order of the axes where it is not known", () => {
+    const point: Geometry = { type: "Point", coordinates: [13, 52] };
+    const options = {
+      srsName: "urn:ogc:def:crs:EPSG::20004",
+      reproject: ([x = 0, y = 0]: readonly number[]) => [x * 10, y * 10],
+    };
+    expect(() => fromGeoJson(point, options)).toThrow(TypeError);
+    expect(() => fromGeoJson(point, options)).toThrow(/EPSG::20004.*axisOrder/);
+    const written = (axisOrder: "xy" | "yx") =>
+      buildGml(fromGeoJson(point, { ...options, axisOrder }), adapter);
+    expect(written("yx")).toContain("<gml:pos>520 130<");
+    expect(written("xy")).toContain("<gml:pos>130 520<");
+  });
+
+  it("writes the axes in another order when told to", () => {
+    const point: Geometry = { type: "Point", coordinates: [13, 52] };
+    expect(buildGml(fromGeoJson(point, { axisOrder: "xy" }), adapter)).toContain("<gml:pos>13 52<");
+  });
+
   it("names the features", () => {
     const options = { name: "Road", namespace: "urn:app", prefix: "app" };
     const xml = buildGml(fromGeoJson(feature({ lanes: 2 }), options), adapter);

@@ -44,6 +44,8 @@ const pointIn = (srsName: string, pos = "52.5 13.4") =>
 const envelope = (attributes: string, lower: string, upper: string) =>
   `<gml:Envelope${attributes}><gml:lowerCorner>${lower}</gml:lowerCorner><gml:upperCorner>${upper}</gml:upperCorner></gml:Envelope>`;
 
+const tenth = ([x = 0, y = 0]: readonly number[]) => [x / 10, y / 10];
+
 const curve = (segments: string) =>
   `<gml:Curve><gml:segments>${segments}</gml:segments></gml:Curve>`;
 
@@ -190,6 +192,34 @@ describe("the coordinates of toGeoJson", () => {
       type: "Point",
       coordinates: [500000, 5800000],
     });
+  });
+
+  it.each(["urn:ogc:def:crs:EPSG::20004", "urn:example:grid"])(
+    "need the order of the axes of %s, which is not known",
+    (srsName) => {
+      const point = pointIn(srsName, "60 30");
+      expect(() => geometry(point, { reproject: tenth })).toThrow(CoordinatesError);
+      expect(() => geometry(point, { reproject: tenth })).toThrow(/axisOrder/);
+      expect(() => geometry(point, { reproject: false })).toThrow(srsName);
+      expect(geometry(point, { reproject: tenth, axisOrder: "yx" })).toEqual({
+        type: "Point",
+        coordinates: [3, 6],
+      });
+      expect(geometry(point, { reproject: false, axisOrder: "xy" })).toEqual({
+        type: "Point",
+        coordinates: [60, 30],
+      });
+    },
+  );
+
+  it("report an order that is not known, and keep the other features", () => {
+    const reports: ToGeoJsonReport[] = [];
+    const { features } = toGeoJson(
+      road(`<app:at>${pointIn("urn:ogc:def:crs:EPSG::20004")}</app:at>`),
+      { reproject: false, errors: "report", onReport: (report) => reports.push(report) },
+    );
+    expect(features).toMatchObject([{ id: "r1", geometry: null }]);
+    expect(reports[0]?.error.message).toMatch(/axisOrder/);
   });
 
   it("are checked when there is no reference system", () => {
