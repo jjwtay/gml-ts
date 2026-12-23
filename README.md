@@ -56,6 +56,7 @@ npm run typecheck   # tsc --noEmit for every package and the scripts
 npm run lint        # oxlint, zero warnings
 npm run format      # oxfmt
 npm run build       # tsc -> packages/*/dist
+npm run smoke       # uses the built packages in plain Node.js
 npm run docs:build  # the documentation site, into docs/.vitepress/dist
 npm run check       # all of the above, as CI runs them
 ```

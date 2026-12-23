@@ -154,6 +154,9 @@ npm run typecheck
 # Build all packages in packages/*
 npm run build
 
+# Use the built packages in plain Node.js, as CI does in the oldest supported version
+npm run smoke
+
 # Preview the documentation site while editing
 npm run docs:dev
 
