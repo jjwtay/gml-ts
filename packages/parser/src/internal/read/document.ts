@@ -18,6 +18,7 @@ import {
   GML_NAMESPACE,
   GML32_NAMESPACE,
   isWfs,
+  WFS20_NAMESPACE,
   XLINK_NAMESPACE,
   XSI_NAMESPACE,
 } from "../namespaces.js";
@@ -194,22 +195,46 @@ function readProperty<V extends GmlVersion>(located: Located, context: Context<V
   };
 }
 
+/**
+ * Whether `child` has the bounds of `parent`. A collection of WFS 2.0 has them in
+ * an element of its own namespace, with the same content.
+ */
+function isBounds<V extends GmlVersion>(
+  parent: Located,
+  child: Located,
+  { support }: Context<V>,
+): boolean {
+  return (
+    child.name === "boundedBy" &&
+    (child.namespace === support.namespace ||
+      (child.namespace === WFS20_NAMESPACE && parent.namespace === WFS20_NAMESPACE))
+  );
+}
+
+function readBounds<V extends GmlVersion>(
+  located: Located,
+  context: Context<V>,
+): GmlBoundedBy<V> | undefined {
+  const { support, aliases } = context;
+  const asGml = { ...context, aliases: { ...aliases, [WFS20_NAMESPACE]: support.namespace } };
+  return unlessInvalid(located, context, () => readWith(support.boundedBy, located, asGml));
+}
+
 /** Reads the children of a feature or collection: its bounds and its properties. */
 function readProperties<V extends GmlVersion>(
   parent: Located,
   children: readonly Located[],
   context: Context<V>,
 ): { readonly boundedBy?: GmlBoundedBy<V>; readonly properties: readonly GmlProperty<V>[] } {
-  const { support, onReport } = context;
+  const { onReport } = context;
   if (!isBlank(textOf(parent.element))) {
     onReport({ reason: "unknownText", path: parent.path, message: "unknown text" });
   }
   let boundedBy: GmlBoundedBy<V> | undefined;
   const properties: GmlProperty<V>[] = [];
   for (const child of children) {
-    const isBounds = child.name === "boundedBy" && child.namespace === support.namespace;
-    if (isBounds && boundedBy === undefined) {
-      boundedBy = unlessInvalid(child, context, () => readWith(support.boundedBy, child, context));
+    if (boundedBy === undefined && isBounds(parent, child, context)) {
+      boundedBy = readBounds(child, context);
       if (boundedBy !== undefined) {
         continue;
       }

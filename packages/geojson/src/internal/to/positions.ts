@@ -12,15 +12,24 @@ import type { ToGeoJsonOptions } from "../../types.js";
 import { dimensionOf, isLikeWgs84 } from "../reference-systems.js";
 import { heldBy, listOf, type Shape } from "./shape.js";
 
+/** What the bounds of a feature or collection say about the geometries in it. */
+export interface Bounds {
+  readonly srsName: string | undefined;
+  /** How many numbers a position has. */
+  readonly dimension: number | undefined;
+}
+
 /** What a geometry has from those it is in. */
 export interface Inherited {
   readonly srsName: string | undefined;
   readonly dimension: number | undefined;
+  readonly bounds: Bounds;
 }
 
 /** `inherited`, with what `shape` says itself. */
 export function inherit(shape: Shape, inherited: Inherited): Inherited {
   return {
+    ...inherited,
     srsName: shape.srsName ?? inherited.srsName,
     dimension: shape.srsDimension ?? inherited.dimension,
   };
@@ -36,11 +45,23 @@ function numbersOf({ value }: Shape): readonly number[] {
   return value;
 }
 
+/**
+ * How many numbers a position has where the geometry does not say. The bounds are
+ * for geometries of the same reference system, and can be wrong.
+ */
+function guessDimension(length: number, { srsName, bounds }: Inherited): number {
+  const { dimension = 0 } = bounds;
+  if (dimension >= 2 && srsName === bounds.srsName && length % dimension === 0) {
+    return dimension;
+  }
+  return length % 2 !== 0 && length % 3 === 0 ? 3 : 2;
+}
+
 function ofPosList(list: Shape, inherited: Inherited): Position[] {
   const numbers = numbersOf(list);
-  const { srsName, dimension = dimensionOf(srsName) } = inherit(list, inherited);
-  const isOfThree = numbers.length % 2 !== 0 && numbers.length % 3 === 0;
-  return parsePosList(numbers, dimension ?? (isOfThree ? 3 : 2));
+  const inside = inherit(list, inherited);
+  const dimension = inside.dimension ?? dimensionOf(inside.srsName);
+  return parsePosList(numbers, dimension ?? guessDimension(numbers.length, inside));
 }
 
 function ofCoord({ X, Y, Z }: Shape): Position {

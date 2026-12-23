@@ -21,6 +21,35 @@ describe("parseSrsName", () => {
     expect(parseSrsName(srsName)).toEqual({ authority, code, axisOrder });
   });
 
+  it.each([
+    [4087, "WGS 84 / World Equidistant Cylindrical"],
+    [4328, "WGS 84, geocentric"],
+    [4484, "Mexico ITRF92 / UTM zone 11N"],
+    [4559, "RRAF 1991 / UTM zone 20N"],
+    [4647, "ETRS89 / UTM zone 32N (zE-N)"],
+    [4896, "ITRF2005, geocentric"],
+    [4919, "ITRF2000, geocentric"],
+    [28992, "Amersfoort / RD New"],
+  ])("has x first in %i, %s", (code) => {
+    expect(parseSrsName(`urn:ogc:def:crs:EPSG::${code}`)?.axisOrder).toBe("xy");
+  });
+
+  it.each([
+    [4258, "ETRS89"],
+    [4386, "ISN93, with a height"],
+    [4490, "China Geodetic Coordinate System 2000"],
+    [4547, "CGCS2000 / 3-degree Gauss-Kruger CM 114E"],
+    [4937, "ETRS89, with a height"],
+    [3059, "LKS-92 / Latvia TM"],
+    [3301, "Estonian Coordinate System of 1997"],
+    [3844, "Pulkovo 1942(58) / Stereo70"],
+    [5110, "ETRS89 / NTM zone 10"],
+    [5186, "KGD2002 / Central Belt 2010"],
+    [31257, "MGI / Austria GK M28"],
+  ])("has y first in %i, %s", (code) => {
+    expect(parseSrsName(`urn:ogc:def:crs:EPSG::${code}`)?.axisOrder).toBe("yx");
+  });
+
   it("does not know other names", () => {
     expect(parseSrsName("#local")).toBeUndefined();
   });

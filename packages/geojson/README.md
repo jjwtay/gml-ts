@@ -27,10 +27,13 @@ GeoJSON has the longitude first, in WGS 84. GML can have any reference system.
 
 - **The order** goes by how the `srsName` is written.
   `urn:ogc:def:crs:EPSG::4326` has the latitude first and is turned around, and
-  `EPSG:4326` has the longitude first. Some programs get this wrong: set
+  `EPSG:4326` has the longitude first. The common systems with the northing first
+  are known, and others are taken to have the easting first. Some programs get this wrong: set
   `axisOrder` to `"xy"` or `"yx"` for their files.
 - **A geometry without a `srsName`** has that of the `boundedBy` of its feature or
   collection, or of the option `srsName`.
+- **Two or three numbers**: a `<gml:posList>` goes by its `srsDimension` or that of
+  its geometry, and otherwise by the `boundedBy` in the same reference system.
 - **Other reference systems** need a function, since this package has no library
   for them. It gets the easting first:
 

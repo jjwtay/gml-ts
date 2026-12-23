@@ -10,7 +10,7 @@ import {
   parseGml,
   strictReadOptions,
 } from "../src/index.js";
-import { GEOMETRY_31, ROAD_2, ROADS_32 } from "./documents.js";
+import { BOUNDED_WFS_20, GEOMETRY_31, ROAD_2, ROADS_32 } from "./documents.js";
 
 const APP = "urn:app";
 const GML32 = "http://www.opengis.net/gml/3.2";
@@ -87,6 +87,24 @@ describe("parseGml", () => {
         { name: "B", id: "b" },
       ],
     });
+  });
+
+  it("reads the bounds that a collection of WFS 2.0 has in the namespace of WFS", () => {
+    const { content } = parseGml(BOUNDED_WFS_20, adapter);
+    expect(content).toMatchObject({
+      kind: "FeatureCollection",
+      boundedBy: { kind: "boundedBy", Envelope: { srsName: "urn:ogc:def:crs:EPSG::4326" } },
+    });
+    expect(content).not.toHaveProperty("properties");
+  });
+
+  it("reports what it cannot read of the bounds of WFS 2.0, and keeps the rest", () => {
+    const { document, reports } = reported(BOUNDED_WFS_20.replace("50 8", "50 x"));
+    expect(document.content).toMatchObject({
+      boundedBy: { Envelope: { upperCorner: { value: [51, 9] } } },
+    });
+    expect(reports[0]).toMatchObject({ reason: "invalid" });
+    expect(reports[0]?.path).toMatch(/^\/FeatureCollection\/boundedBy\/Envelope/);
   });
 
   it("reads the members of a CityGML model", () => {
