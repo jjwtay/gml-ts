@@ -32,7 +32,7 @@ import {
 } from "./github.mjs";
 
 const NOTICE = "_Automatic review: nobody read it before it was posted._";
-const VERDICT = /^\*\*(Sign off with changes|Sign off|Reject)\b/;
+const VERDICT = /^\*\*(Sign off with changes|Sign off|Reject|Question)\b/;
 const ISSUES = `repos/${OWNER}/${REPOSITORY}/issues`;
 
 function read(path) {
@@ -82,6 +82,14 @@ function load(number) {
   return { issue, comments, asked: askedAt(number), version: versionOf(issue, comments) };
 }
 
+/** Marks every line, so that no text can pass for the line that says who wrote a comment. */
+function quoted(text) {
+  return (text ?? "")
+    .split(/\r\n|[\n\r\u2028\u2029]/)
+    .map((line) => `> ${line}`.trimEnd())
+    .join("\n");
+}
+
 /** Why there is nothing to answer, if so. */
 function obstacleOf({ issue, comments, asked, version }) {
   if (issue.state !== "open") {
@@ -117,7 +125,7 @@ function show(number) {
     const author = isOurs(item)
       ? authorOf(item)
       : `${item.user.login}, who is NOT one of the projects`;
-    console.log(`\n---- ${author}, ${item.created_at}\n${item.body}`);
+    console.log(`\n---- ${author}, ${item.created_at}\n${quoted(item.body)}`);
   }
 }
 
@@ -125,7 +133,7 @@ function show(number) {
 function verdictObstacleOf(line, answer) {
   const isRecommendation = RECOMMENDATION.test(line);
   if (!VERDICT.test(line) && !isRecommendation) {
-    return "the third line has to start with a verdict in bold, or with a recommendation";
+    return "the third line has to start with a verdict or Question in bold, or with a recommendation";
   }
   const objection = isRecommendation || SIGN_OFF.test(line) ? objectionOf(answer) : undefined;
   return objection?.isIncomplete || !isRecommendation ? objection?.reason : undefined;

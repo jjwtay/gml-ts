@@ -15,14 +15,14 @@ export const SIGN_OFF = /^\*\*Sign off\b/im;
 export const RECOMMENDATION =
   /^\*\*Waits for the user\. Recommendation: (sign off with changes|sign off)\.\*\* This is not a sign-off\./;
 
+const VALUE = /^(yes|no|not checked)(?=$|[.,;:](?: |$))/;
+
 /** Why the points of an answer do not allow a sign-off without the user, if so. */
 export function objectionOf(answer) {
   const lines = answer.split(/\r?\n/);
   for (const point of POINTS) {
     const found = lines.filter((line) => line.startsWith(`- ${point}: `));
-    const value = /^(yes|no|not checked)(?=$|[.,;:] )/.exec(
-      found[0]?.slice(point.length + 4) ?? "",
-    );
+    const value = VALUE.exec(found[0]?.slice(point.length + 4) ?? "");
     if (found.length !== 1 || value === null) {
       return {
         isIncomplete: true,
@@ -31,7 +31,10 @@ export function objectionOf(answer) {
     }
   }
   const open = lines.filter((line) =>
-    POINTS.some((point) => line.startsWith(`- ${point}: `) && !/: no(?=$|[.,;:] )/.test(line)),
+    POINTS.some(
+      (point) =>
+        line.startsWith(`- ${point}: `) && VALUE.exec(line.slice(point.length + 4))?.[1] !== "no",
+    ),
   );
   return open.length === 0
     ? undefined
