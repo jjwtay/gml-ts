@@ -188,6 +188,7 @@ _Automatic review: nobody read it before it was posted._
 node .claude/skills/xmlez-review/scripts/pull-request.mjs post 44 <file> --commit <commit of show>
 ```
 
+- Write no verdict in bold anywhere else in the answer, so that nobody can take it for ours: the script refuses it.
 - **Object** when something is not as agreed, or does not work: say what, with a small example, and what would settle it. An idea that goes beyond what was agreed is no reason to object: name it as a remark.
 - **Could not check** when the network, the tools or the time did not allow it. Say what is missing. Never sign off on what was not tested.
 - Post one comment on that one pull request, only with this script. Change nothing else on GitHub, and do not commit or push.

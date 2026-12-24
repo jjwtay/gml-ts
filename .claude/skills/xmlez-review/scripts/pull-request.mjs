@@ -19,6 +19,8 @@ import { isOurs, NOTICE, quoted, read, readAll } from "./rest.mjs";
 /** xmlez adds it when it asks for the sign-offs. */
 const LABEL = "needs-sign-offs";
 const VERDICT = /^\*\*(Sign off|Object|Could not check)\*\* on commit ([0-9a-f]{40})\./;
+/** Anywhere in a text, since others can take it for the verdict. */
+const BOLD_VERDICT = /\*\*(sign off|object|could not check)\b/i;
 /** What a sign-off says yes to. */
 const POINTS = [
   "The packages of this commit were built and installed",
@@ -97,7 +99,7 @@ function show(number) {
 
 function post(number, file, commit, isDryRun) {
   const answer = readFileSync(file, "utf8").trim();
-  const [first, second] = answer.split(/\r?\n/).filter((line) => line.trim() !== "");
+  const [first, second, third] = answer.split(/\r?\n/).filter((line) => line.trim() !== "");
   const given = verdictOf(answer);
   const loaded = load(number);
   const gap = given?.verdict === "Sign off" ? gapOf(answer) : undefined;
@@ -106,6 +108,9 @@ function post(number, file, commit, isDryRun) {
     (second !== NOTICE && `the second line has to be ${NOTICE}`) ||
     (given === undefined &&
       'the third line has to be "**Sign off** on commit <40 digits>.", or with Object or Could not check') ||
+    // Without the stars that the line itself starts with.
+    (BOLD_VERDICT.test(answer.slice(answer.indexOf(third) + 2)) &&
+      "only the third line can have a verdict in bold") ||
     (given.commit !== commit && "the answer names another commit than --commit") ||
     (gap !== undefined && `a sign-off needs the line "- ${gap}: yes"`) ||
     (loaded.head !== commit && `the pull request has another commit now: ${loaded.head}`) ||
