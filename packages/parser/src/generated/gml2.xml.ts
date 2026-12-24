@@ -16,6 +16,7 @@ type Read<T> = (
 interface Child {
   readonly element: XmlElement;
   readonly scope: Scope;
+  readonly tag: string;
   readonly name: string;
 }
 
@@ -86,6 +87,26 @@ function orAbsent<T>(read: Scalar<T>): Scalar<T | undefined> {
       : read(text, path, options);
 }
 
+type Defined<T> = {
+  [K in keyof T as undefined extends T[K] ? never : K]: T[K];
+} & { [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined> };
+
+function defined<const T extends object>(members: T): Defined<T>;
+function defined(members: Readonly<Record<string, unknown>>): object {
+  const result: Record<string, unknown> = {};
+  for (const name in members) {
+    const value = members[name];
+    if (value !== undefined && Object.prototype.hasOwnProperty.call(members, name)) {
+      result[name] = value;
+    }
+  }
+  return result;
+}
+
+function filled<T extends { readonly length: number }>(values: T): T | undefined {
+  return values.length === 0 ? undefined : values;
+}
+
 function scopeOf(element: XmlElement, parent: Scope): Scope {
   let scope = parent;
   for (const [name, value] of Object.entries(getAttributes(element))) {
@@ -104,6 +125,34 @@ function namespaceOf(scope: Scope, prefix: string, options: XmlReadOptions): str
   return typeof alias === "string" ? alias : uri;
 }
 
+function clarkName(tag: string, scope: Scope, options: XmlReadOptions): string {
+  const colon = tag.indexOf(":");
+  const prefix = colon === -1 ? "" : tag.slice(0, colon);
+  return "{" + namespaceOf(scope, prefix, options) + "}" + tag.slice(colon + 1);
+}
+
+function is(child: Child, name: string): boolean {
+  return child.name === name || child.tag === name;
+}
+
+function nameIn(child: Child, readers: Readonly<Record<string, unknown>>): string | undefined {
+  const isTag = ownValue(readers, child.tag) !== undefined;
+  if (ownValue(readers, child.name) === undefined) {
+    return isTag ? child.tag : undefined;
+  }
+  return isTag ? Object.keys(readers).find((name) => is(child, name)) : child.name;
+}
+
+function named(
+  children: readonly Child[],
+  readers: Readonly<Record<string, unknown>>,
+): Child[] {
+  return children.flatMap((child) => {
+    const name = nameIn(child, readers);
+    return name === undefined ? [] : [name === child.name ? child : { ...child, name }];
+  });
+}
+
 function matches(
   element: XmlElement,
   scope: Scope,
@@ -111,12 +160,7 @@ function matches(
   options: XmlReadOptions,
 ): boolean {
   const tag = getTagName(element);
-  if (!name.startsWith("{")) {
-    return tag === name;
-  }
-  const colon = tag.indexOf(":");
-  const prefix = colon === -1 ? "" : tag.slice(0, colon);
-  return "{" + namespaceOf(scope, prefix, options) + "}" + tag.slice(colon + 1) === name;
+  return tag === name || clarkName(tag, scope, options) === name;
 }
 
 function localName(name: string): string {
@@ -129,20 +173,21 @@ function textOf(element: XmlElement): string {
     .join("");
 }
 
-function childElements(
-  element: XmlElement,
-  scope: Scope,
-  names: readonly string[],
-  options: XmlReadOptions,
-): Child[] {
-  return getChildren(element).flatMap((node): Child[] => {
-    if (isXmlText(node)) {
-      return [];
+function childElements(element: XmlElement, scope: Scope, options: XmlReadOptions): Child[] {
+  const children: Child[] = [];
+  for (const node of getChildren(element)) {
+    if (!isXmlText(node)) {
+      const childScope = scopeOf(node, scope);
+      const tag = getTagName(node);
+      children.push({
+        element: node,
+        scope: childScope,
+        tag,
+        name: clarkName(tag, childScope, options),
+      });
     }
-    const childScope = scopeOf(node, scope);
-    const name = names.find((candidate) => matches(node, childScope, candidate, options));
-    return name === undefined ? [] : [{ element: node, scope: childScope, name }];
-  });
+  }
+  return children;
 }
 
 function attributeValue<T>(
@@ -208,27 +253,36 @@ function scalarElement<T>(read: Scalar<T>): Read<T> {
       if (value === undefined) {
         reportEmpty(path, elementName(element, scope, options), options);
       }
-      reportUnread(element, path, scope, [], [], true, options);
+      reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
     }
     return value;
   };
 }
 
 function one<T>(
-  element: XmlElement,
+  children: readonly Child[],
   path: string,
-  scope: Scope,
   name: string,
   read: Read<T>,
   options: XmlReadOptions,
   needed = false,
 ): T | undefined {
-  const found = childElements(element, scope, [name], options);
+  let first: Child | undefined;
+  let count = 0;
+  for (const child of children) {
+    if (is(child, name)) {
+      first ??= child;
+      count++;
+    }
+  }
+  if (first === undefined) {
+    return undefined;
+  }
   const tooMany = (): XmlDataError =>
-    new XmlDataError(path, "expected at most one <" + localName(name) + ">, found " + found.length);
+    new XmlDataError(path, "expected at most one <" + localName(name) + ">, found " + count);
   if (options.errors === "report") {
     return firstReadable(
-      found,
+      children.filter((child) => is(child, name)).map((child) => ({ ...child, name })),
       path,
       (child, at, inner) => read(child.element, at, child.scope, inner),
       tooMany,
@@ -236,37 +290,39 @@ function one<T>(
       options,
     );
   }
-  if (found.length > 1) {
+  if (count > 1) {
     throw tooMany();
   }
-  const [first] = found;
-  return first === undefined
-    ? undefined
-    : read(first.element, path + "/" + localName(name), first.scope, options);
+  return read(first.element, path + "/" + localName(name), first.scope, options);
 }
 
 function many<T>(
-  element: XmlElement,
+  children: readonly Child[],
   path: string,
-  scope: Scope,
   name: string,
   read: Read<T>,
   options: XmlReadOptions,
 ): T[] {
-  return childElements(element, scope, [name], options).flatMap((child, index) => {
-    const at = path + "/" + localName(name) + "[" + index + "]";
-    return kept((inner) => read(child.element, at, child.scope, inner), at, name, options);
-  });
+  const values: T[] = [];
+  let index = 0;
+  for (const child of children) {
+    if (is(child, name)) {
+      const at = path + "/" + localName(name) + "[" + index++ + "]";
+      values.push(
+        ...kept((inner) => read(child.element, at, child.scope, inner), at, name, options),
+      );
+    }
+  }
+  return values;
 }
 
 function choice<T>(
-  element: XmlElement,
+  children: readonly Child[],
   path: string,
-  scope: Scope,
   readers: Readonly<Record<string, Read<T>>>,
   options: XmlReadOptions,
 ): T[] {
-  return childElements(element, scope, Object.keys(readers), options).flatMap((child, index) => {
+  return named(children, readers).flatMap((child, index) => {
     const read = readers[child.name] ?? fail(path, "no reader for " + child.name);
     const at = path + "/" + localName(child.name) + "[" + index + "]";
     return kept((inner) => read(child.element, at, child.scope, inner), at, child.name, options);
@@ -279,15 +335,14 @@ function distinctName(name: string, names: readonly string[]): string {
 }
 
 function oneOf<T>(
-  element: XmlElement,
+  children: readonly Child[],
   path: string,
-  scope: Scope,
   readers: Readonly<Record<string, Read<T>>>,
   options: XmlReadOptions,
   needed = false,
 ): T | undefined {
   const names = Object.keys(readers);
-  const found = childElements(element, scope, names, options);
+  const found = named(children, readers);
   const preferred =
     found.length > 1
       ? found.filter((child) => options.preferElements?.includes(child.name) === true)
@@ -407,7 +462,7 @@ function reportEmpty(path: string, name: string, options: XmlReadOptions): void 
 
 function reportElements(
   reason: XmlReadReportReason,
-  found: readonly Omit<Child, "element">[],
+  found: readonly Pick<Child, "name" | "scope">[],
   path: string,
   message: string,
   options: XmlReadOptions,
@@ -464,6 +519,7 @@ function reportAttributes(
 
 function reportUnread(
   element: XmlElement,
+  children: readonly Child[],
   path: string,
   scope: Scope,
   elements: readonly string[] | "any",
@@ -480,15 +536,12 @@ function reportUnread(
   if (elements === "any") {
     return;
   }
-  const unknown = getChildren(element).flatMap((node) => {
-    if (isXmlText(node)) {
-      return [];
-    }
-    const childScope = scopeOf(node, scope);
-    return elements.some((name) => matches(node, childScope, name, options))
-      ? []
-      : [{ name: elementName(node, childScope, options), scope: childScope }];
-  });
+  const unknown = children
+    .filter((child) => !elements.some((name) => is(child, name)))
+    .map((child) => ({
+      name: elementName(child.element, child.scope, options),
+      scope: child.scope,
+    }));
   reportElements("unknownElement", unknown, path, "unknown element", options);
 }
 
@@ -946,22 +999,77 @@ function settle(element: XmlElement, outer: Outer): XmlElement {
 
 const NAMESPACES: Scope = {"gml":"http://www.opengis.net/gml","xlink":"http://www.w3.org/1999/xlink"};
 
+const N0 = "{http://www.opengis.net/gml}Box";
+const N1 = "{http://www.opengis.net/gml}null";
+const N2 = "{http://www.opengis.net/gml}coord";
+const N3 = "{http://www.opengis.net/gml}coordinates";
+const N4 = "{http://www.w3.org/1999/xlink}type";
+const N5 = "{http://www.w3.org/1999/xlink}href";
+const N6 = "{http://www.w3.org/1999/xlink}role";
+const N7 = "{http://www.w3.org/1999/xlink}arcrole";
+const N8 = "{http://www.w3.org/1999/xlink}title";
+const N9 = "{http://www.w3.org/1999/xlink}show";
+const N10 = "{http://www.w3.org/1999/xlink}actuate";
+const N11 = "{http://www.opengis.net/gml}remoteSchema";
+const N12 = "{http://www.opengis.net/gml}LineString";
+const N13 = "{http://www.opengis.net/gml}Point";
+const N14 = "{http://www.opengis.net/gml}X";
+const N15 = "{http://www.opengis.net/gml}Y";
+const N16 = "{http://www.opengis.net/gml}Z";
+const N17 = "{http://www.opengis.net/gml}Polygon";
+const N18 = "{http://www.opengis.net/gml}geometryMember";
+const N19 = "{http://www.opengis.net/gml}pointMember";
+const N20 = "{http://www.opengis.net/gml}lineStringMember";
+const N21 = "{http://www.opengis.net/gml}polygonMember";
+const N22 = "{http://www.opengis.net/gml}LinearRing";
+const N23 = "{http://www.opengis.net/gml}MultiGeometry";
+const N24 = "{http://www.opengis.net/gml}MultiPoint";
+const N25 = "{http://www.opengis.net/gml}MultiLineString";
+const N26 = "{http://www.opengis.net/gml}MultiPolygon";
+const N27 = "{http://www.opengis.net/gml}outerBoundaryIs";
+const N28 = "{http://www.opengis.net/gml}innerBoundaryIs";
+const N29 = "{http://www.opengis.net/gml}boundedBy";
+const N30 = "{http://www.opengis.net/gml}centerLineOf";
+const N31 = "{http://www.opengis.net/gml}centerOf";
+const N32 = "{http://www.opengis.net/gml}coverage";
+const N33 = "{http://www.opengis.net/gml}edgeOf";
+const N34 = "{http://www.opengis.net/gml}extentOf";
+const N35 = "{http://www.opengis.net/gml}featureMember";
+const N36 = "{http://www.opengis.net/gml}geometryProperty";
+const N37 = "{http://www.opengis.net/gml}lineStringProperty";
+const N38 = "{http://www.opengis.net/gml}location";
+const N39 = "{http://www.opengis.net/gml}multiCenterLineOf";
+const N40 = "{http://www.opengis.net/gml}multiCenterOf";
+const N41 = "{http://www.opengis.net/gml}multiCoverage";
+const N42 = "{http://www.opengis.net/gml}multiEdgeOf";
+const N43 = "{http://www.opengis.net/gml}multiExtentOf";
+const N44 = "{http://www.opengis.net/gml}multiGeometryProperty";
+const N45 = "{http://www.opengis.net/gml}multiLineStringProperty";
+const N46 = "{http://www.opengis.net/gml}multiLocation";
+const N47 = "{http://www.opengis.net/gml}multiPointProperty";
+const N48 = "{http://www.opengis.net/gml}multiPolygonProperty";
+const N49 = "{http://www.opengis.net/gml}multiPosition";
+const N50 = "{http://www.opengis.net/gml}pointProperty";
+const N51 = "{http://www.opengis.net/gml}polygonProperty";
+const N52 = "{http://www.opengis.net/gml}position";
+
 function readBoundedBy(
   element: XmlElement,
   path: string,
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.BoundedBy {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Box","{http://www.opengis.net/gml}null"], [], false, options);
+    reportUnread(element, children, path, scope, [N0, N1], [], false, options);
   }
-  const v0 = one(element, path, scope, "{http://www.opengis.net/gml}Box", readBoxType, options);
-  const v1 = one(element, path, scope, "{http://www.opengis.net/gml}null", scalarElement(orAbsent(scalarEnum(["inapplicable","unknown","unavailable","missing"]))), options);
-  return {
-    ...(v0 === undefined ? {} : { Box: v0 }),
-    ...(v1 === undefined ? {} : { null: v1 }),
+  const v0 = one(children, path, N0, readBoxType, options);
+  const v1 = one(children, path, N1, scalarElement(orAbsent(scalarEnum(["inapplicable","unknown","unavailable","missing"]))), options);
+  return defined({
+    Box: v0,
+    null: v1,
     kind: "boundedBy",
-  };
+  });
 }
 
 function writeBoundedBy(value: $gml2.BoundedBy, name: string): XmlElement {
@@ -982,20 +1090,21 @@ function readBox(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.Box {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2.length === 0 ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
+  const v2 = many(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: filled(v2),
+    coordinates: v3,
     kind: "Box",
-  };
+  });
 }
 
 function writeBox(value: $gml2.Box, name: string): XmlElement {
@@ -1024,19 +1133,20 @@ function readBoxType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.BoxType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2.length === 0 ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
-  };
+  const v2 = many(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: filled(v2),
+    coordinates: v3,
+  });
 }
 
 function writeBoxType(value: $gml2.BoxType, name: string): XmlElement {
@@ -1065,30 +1175,31 @@ function readCenterLineOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.CenterLineOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N12], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LineString", readLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LineString: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N12, readLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LineString: v8,
     kind: "centerLineOf",
-  };
+  });
 }
 
 function writeCenterLineOf(value: $gml2.CenterLineOf, name: string): XmlElement {
@@ -1130,30 +1241,31 @@ function readCenterOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.CenterOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Point", readPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Point: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N13, readPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Point: v8,
     kind: "centerOf",
-  };
+  });
 }
 
 function writeCenterOf(value: $gml2.CenterOf, name: string): XmlElement {
@@ -1195,18 +1307,19 @@ function readCoord(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.Coord {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}X","{http://www.opengis.net/gml}Y","{http://www.opengis.net/gml}Z"], [], false, options);
+    reportUnread(element, children, path, scope, [N14, N15, N16], [], false, options);
   }
-  const v0 = required(one(element, path, scope, "{http://www.opengis.net/gml}X", scalarElement(orAbsent(scalarNumber)), options, true), path + "/X");
-  const v1 = one(element, path, scope, "{http://www.opengis.net/gml}Y", scalarElement(orAbsent(scalarNumber)), options);
-  const v2 = one(element, path, scope, "{http://www.opengis.net/gml}Z", scalarElement(orAbsent(scalarNumber)), options);
-  return {
+  const v0 = required(one(children, path, N14, scalarElement(orAbsent(scalarNumber)), options, true), path + "/X");
+  const v1 = one(children, path, N15, scalarElement(orAbsent(scalarNumber)), options);
+  const v2 = one(children, path, N16, scalarElement(orAbsent(scalarNumber)), options);
+  return defined({
     X: v0,
-    ...(v1 === undefined ? {} : { Y: v1 }),
-    ...(v2 === undefined ? {} : { Z: v2 }),
+    Y: v1,
+    Z: v2,
     kind: "coord",
-  };
+  });
 }
 
 function writeCoord(value: $gml2.Coord, name: string): XmlElement {
@@ -1229,19 +1342,19 @@ function readCoordinates(
   options: XmlReadOptions,
 ): $gml2.Coordinates {
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, [], ["decimal","cs","ts"], true, options);
+    reportUnread(element, childElements(element, scope, options), path, scope, [], ["decimal", "cs", "ts"], true, options);
   }
   const v0 = attribute(element, "decimal", path, scalarString, options);
   const v1 = attribute(element, "cs", path, scalarString, options);
   const v2 = attribute(element, "ts", path, scalarString, options);
   const v3 = scalarString(textOf(element), path, options);
-  return {
-    ...(v0 === undefined ? {} : { decimal: v0 }),
-    ...(v1 === undefined ? {} : { cs: v1 }),
-    ...(v2 === undefined ? {} : { ts: v2 }),
+  return defined({
+    decimal: v0,
+    cs: v1,
+    ts: v2,
     value: v3,
     kind: "coordinates",
-  };
+  });
 }
 
 function writeCoordinates(value: $gml2.Coordinates, name: string): XmlElement {
@@ -1267,18 +1380,18 @@ function readCoordinatesType(
   options: XmlReadOptions,
 ): $gml2.CoordinatesType {
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, [], ["decimal","cs","ts"], true, options);
+    reportUnread(element, childElements(element, scope, options), path, scope, [], ["decimal", "cs", "ts"], true, options);
   }
   const v0 = attribute(element, "decimal", path, scalarString, options);
   const v1 = attribute(element, "cs", path, scalarString, options);
   const v2 = attribute(element, "ts", path, scalarString, options);
   const v3 = scalarString(textOf(element), path, options);
-  return {
-    ...(v0 === undefined ? {} : { decimal: v0 }),
-    ...(v1 === undefined ? {} : { cs: v1 }),
-    ...(v2 === undefined ? {} : { ts: v2 }),
+  return defined({
+    decimal: v0,
+    cs: v1,
+    ts: v2,
     value: v3,
-  };
+  });
 }
 
 function writeCoordinatesType(value: $gml2.CoordinatesType, name: string): XmlElement {
@@ -1303,17 +1416,18 @@ function readCoordType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.CoordType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}X","{http://www.opengis.net/gml}Y","{http://www.opengis.net/gml}Z"], [], false, options);
+    reportUnread(element, children, path, scope, [N14, N15, N16], [], false, options);
   }
-  const v0 = required(one(element, path, scope, "{http://www.opengis.net/gml}X", scalarElement(orAbsent(scalarNumber)), options, true), path + "/X");
-  const v1 = one(element, path, scope, "{http://www.opengis.net/gml}Y", scalarElement(orAbsent(scalarNumber)), options);
-  const v2 = one(element, path, scope, "{http://www.opengis.net/gml}Z", scalarElement(orAbsent(scalarNumber)), options);
-  return {
+  const v0 = required(one(children, path, N14, scalarElement(orAbsent(scalarNumber)), options, true), path + "/X");
+  const v1 = one(children, path, N15, scalarElement(orAbsent(scalarNumber)), options);
+  const v2 = one(children, path, N16, scalarElement(orAbsent(scalarNumber)), options);
+  return defined({
     X: v0,
-    ...(v1 === undefined ? {} : { Y: v1 }),
-    ...(v2 === undefined ? {} : { Z: v2 }),
-  };
+    Y: v1,
+    Z: v2,
+  });
 }
 
 function writeCoordType(value: $gml2.CoordType, name: string): XmlElement {
@@ -1335,30 +1449,31 @@ function readCoverage(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.Coverage {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Polygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N17], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Polygon", readPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Polygon: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N17, readPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Polygon: v8,
     kind: "coverage",
-  };
+  });
 }
 
 function writeCoverage(value: $gml2.Coverage, name: string): XmlElement {
@@ -1400,30 +1515,31 @@ function readEdgeOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.EdgeOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N12], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LineString", readLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LineString: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N12, readLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LineString: v8,
     kind: "edgeOf",
-  };
+  });
 }
 
 function writeEdgeOf(value: $gml2.EdgeOf, name: string): XmlElement {
@@ -1465,30 +1581,31 @@ function readExtentOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.ExtentOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Polygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N17], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Polygon", readPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Polygon: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N17, readPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Polygon: v8,
     kind: "extentOf",
-  };
+  });
 }
 
 function writeExtentOf(value: $gml2.ExtentOf, name: string): XmlElement {
@@ -1531,27 +1648,27 @@ function readFeatureMember(
   options: XmlReadOptions,
 ): $gml2.FeatureMember {
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, [], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, childElements(element, scope, options), path, scope, [], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
     kind: "featureMember",
-  };
+  });
 }
 
 function writeFeatureMember(value: $gml2.FeatureMember, name: string): XmlElement {
@@ -1590,17 +1707,18 @@ function readGeometryCollectionType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.GeometryCollectionType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}geometryMember","{http://www.opengis.net/gml}pointMember","{http://www.opengis.net/gml}lineStringMember","{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N18, N19, N20, N21], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = choice<$gml2.GeometryMember | $gml2.PointMember | $gml2.LineStringMember | $gml2.PolygonMember>(element, path, scope, { "{http://www.opengis.net/gml}geometryMember": readGeometryMember, "{http://www.opengis.net/gml}pointMember": readPointMember, "{http://www.opengis.net/gml}lineStringMember": readLineStringMember, "{http://www.opengis.net/gml}polygonMember": readPolygonMember }, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = choice<$gml2.GeometryMember | $gml2.PointMember | $gml2.LineStringMember | $gml2.PolygonMember>(children, path, { [N18]: readGeometryMember, [N19]: readPointMember, [N20]: readLineStringMember, [N21]: readPolygonMember }, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     geometryMember: v2,
-  };
+  });
 }
 
 function writeGeometryCollectionType(value: $gml2.GeometryCollectionType, name: string): XmlElement {
@@ -1637,30 +1755,31 @@ function readGeometryMember(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.GeometryMember {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point","{http://www.opengis.net/gml}LineString","{http://www.opengis.net/gml}LinearRing","{http://www.opengis.net/gml}Polygon","{http://www.opengis.net/gml}MultiGeometry","{http://www.opengis.net/gml}MultiPoint","{http://www.opengis.net/gml}MultiLineString","{http://www.opengis.net/gml}MultiPolygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13, N12, N22, N17, N23, N24, N25, N26], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = oneOf<$gml2.Point | $gml2.LineString | $gml2.LinearRing | $gml2.Polygon | $gml2.MultiGeometry | $gml2.MultiPoint | $gml2.MultiLineString | $gml2.MultiPolygon>(element, path, scope, { "{http://www.opengis.net/gml}Point": readPoint, "{http://www.opengis.net/gml}LineString": readLineString, "{http://www.opengis.net/gml}LinearRing": readLinearRing, "{http://www.opengis.net/gml}Polygon": readPolygon, "{http://www.opengis.net/gml}MultiGeometry": readMultiGeometry, "{http://www.opengis.net/gml}MultiPoint": readMultiPoint, "{http://www.opengis.net/gml}MultiLineString": readMultiLineString, "{http://www.opengis.net/gml}MultiPolygon": readMultiPolygon }, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { _Geometry: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = oneOf<$gml2.Point | $gml2.LineString | $gml2.LinearRing | $gml2.Polygon | $gml2.MultiGeometry | $gml2.MultiPoint | $gml2.MultiLineString | $gml2.MultiPolygon>(children, path, { [N13]: readPoint, [N12]: readLineString, [N22]: readLinearRing, [N17]: readPolygon, [N23]: readMultiGeometry, [N24]: readMultiPoint, [N25]: readMultiLineString, [N26]: readMultiPolygon }, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    _Geometry: v8,
     kind: "geometryMember",
-  };
+  });
 }
 
 function writeGeometryMember(value: $gml2.GeometryMember, name: string): XmlElement {
@@ -1730,30 +1849,31 @@ function readGeometryProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.GeometryProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point","{http://www.opengis.net/gml}LineString","{http://www.opengis.net/gml}LinearRing","{http://www.opengis.net/gml}Polygon","{http://www.opengis.net/gml}MultiGeometry","{http://www.opengis.net/gml}MultiPoint","{http://www.opengis.net/gml}MultiLineString","{http://www.opengis.net/gml}MultiPolygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13, N12, N22, N17, N23, N24, N25, N26], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = oneOf<$gml2.Point | $gml2.LineString | $gml2.LinearRing | $gml2.Polygon | $gml2.MultiGeometry | $gml2.MultiPoint | $gml2.MultiLineString | $gml2.MultiPolygon>(element, path, scope, { "{http://www.opengis.net/gml}Point": readPoint, "{http://www.opengis.net/gml}LineString": readLineString, "{http://www.opengis.net/gml}LinearRing": readLinearRing, "{http://www.opengis.net/gml}Polygon": readPolygon, "{http://www.opengis.net/gml}MultiGeometry": readMultiGeometry, "{http://www.opengis.net/gml}MultiPoint": readMultiPoint, "{http://www.opengis.net/gml}MultiLineString": readMultiLineString, "{http://www.opengis.net/gml}MultiPolygon": readMultiPolygon }, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { _Geometry: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = oneOf<$gml2.Point | $gml2.LineString | $gml2.LinearRing | $gml2.Polygon | $gml2.MultiGeometry | $gml2.MultiPoint | $gml2.MultiLineString | $gml2.MultiPolygon>(children, path, { [N13]: readPoint, [N12]: readLineString, [N22]: readLinearRing, [N17]: readPolygon, [N23]: readMultiGeometry, [N24]: readMultiPoint, [N25]: readMultiLineString, [N26]: readMultiPolygon }, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    _Geometry: v8,
     kind: "geometryProperty",
-  };
+  });
 }
 
 function writeGeometryProperty(value: $gml2.GeometryProperty, name: string): XmlElement {
@@ -1823,30 +1943,31 @@ function readInnerBoundaryIs(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.InnerBoundaryIs {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LinearRing"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N22], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LinearRing", readLinearRingType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LinearRing: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N22, readLinearRingType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LinearRing: v8,
     kind: "innerBoundaryIs",
-  };
+  });
 }
 
 function writeInnerBoundaryIs(value: $gml2.InnerBoundaryIs, name: string): XmlElement {
@@ -1888,20 +2009,21 @@ function readLinearRing(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LinearRing {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2.length === 0 ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
+  const v2 = many(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: filled(v2),
+    coordinates: v3,
     kind: "LinearRing",
-  };
+  });
 }
 
 function writeLinearRing(value: $gml2.LinearRing, name: string): XmlElement {
@@ -1930,29 +2052,30 @@ function readLinearRingMemberType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LinearRingMemberType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LinearRing"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N22], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LinearRing", readLinearRingType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LinearRing: v8 }),
-  };
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N22, readLinearRingType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LinearRing: v8,
+  });
 }
 
 function writeLinearRingMemberType(value: $gml2.LinearRingMemberType, name: string): XmlElement {
@@ -1994,19 +2117,20 @@ function readLinearRingType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LinearRingType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2.length === 0 ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
-  };
+  const v2 = many(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: filled(v2),
+    coordinates: v3,
+  });
 }
 
 function writeLinearRingType(value: $gml2.LinearRingType, name: string): XmlElement {
@@ -2035,20 +2159,21 @@ function readLineString(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LineString {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2.length === 0 ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
+  const v2 = many(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: filled(v2),
+    coordinates: v3,
     kind: "LineString",
-  };
+  });
 }
 
 function writeLineString(value: $gml2.LineString, name: string): XmlElement {
@@ -2077,30 +2202,31 @@ function readLineStringMember(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LineStringMember {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N12], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LineString", readLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LineString: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N12, readLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LineString: v8,
     kind: "lineStringMember",
-  };
+  });
 }
 
 function writeLineStringMember(value: $gml2.LineStringMember, name: string): XmlElement {
@@ -2142,29 +2268,30 @@ function readLineStringMemberType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LineStringMemberType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N12], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LineString", readLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LineString: v8 }),
-  };
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N12, readLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LineString: v8,
+  });
 }
 
 function writeLineStringMemberType(value: $gml2.LineStringMemberType, name: string): XmlElement {
@@ -2206,30 +2333,31 @@ function readLineStringProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LineStringProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N12], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LineString", readLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LineString: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N12, readLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LineString: v8,
     kind: "lineStringProperty",
-  };
+  });
 }
 
 function writeLineStringProperty(value: $gml2.LineStringProperty, name: string): XmlElement {
@@ -2271,19 +2399,20 @@ function readLineStringType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.LineStringType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2.length === 0 ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
-  };
+  const v2 = many(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: filled(v2),
+    coordinates: v3,
+  });
 }
 
 function writeLineStringType(value: $gml2.LineStringType, name: string): XmlElement {
@@ -2312,30 +2441,31 @@ function readLocation(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.Location {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Point", readPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Point: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N13, readPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Point: v8,
     kind: "location",
-  };
+  });
 }
 
 function writeLocation(value: $gml2.Location, name: string): XmlElement {
@@ -2377,30 +2507,31 @@ function readMultiCenterLineOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiCenterLineOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiLineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N25], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiLineString", readMultiLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiLineString: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N25, readMultiLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiLineString: v8,
     kind: "multiCenterLineOf",
-  };
+  });
 }
 
 function writeMultiCenterLineOf(value: $gml2.MultiCenterLineOf, name: string): XmlElement {
@@ -2442,30 +2573,31 @@ function readMultiCenterOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiCenterOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiPoint"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N24], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiPoint", readMultiPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiPoint: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N24, readMultiPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiPoint: v8,
     kind: "multiCenterOf",
-  };
+  });
 }
 
 function writeMultiCenterOf(value: $gml2.MultiCenterOf, name: string): XmlElement {
@@ -2507,30 +2639,31 @@ function readMultiCoverage(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiCoverage {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiPolygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N26], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiPolygon", readMultiPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiPolygon: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N26, readMultiPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiPolygon: v8,
     kind: "multiCoverage",
-  };
+  });
 }
 
 function writeMultiCoverage(value: $gml2.MultiCoverage, name: string): XmlElement {
@@ -2572,30 +2705,31 @@ function readMultiEdgeOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiEdgeOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiLineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N25], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiLineString", readMultiLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiLineString: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N25, readMultiLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiLineString: v8,
     kind: "multiEdgeOf",
-  };
+  });
 }
 
 function writeMultiEdgeOf(value: $gml2.MultiEdgeOf, name: string): XmlElement {
@@ -2637,30 +2771,31 @@ function readMultiExtentOf(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiExtentOf {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiPolygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N26], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiPolygon", readMultiPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiPolygon: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N26, readMultiPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiPolygon: v8,
     kind: "multiExtentOf",
-  };
+  });
 }
 
 function writeMultiExtentOf(value: $gml2.MultiExtentOf, name: string): XmlElement {
@@ -2702,18 +2837,19 @@ function readMultiGeometry(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiGeometry {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}geometryMember","{http://www.opengis.net/gml}pointMember","{http://www.opengis.net/gml}lineStringMember","{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N18, N19, N20, N21], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = choice<$gml2.GeometryMember | $gml2.PointMember | $gml2.LineStringMember | $gml2.PolygonMember>(element, path, scope, { "{http://www.opengis.net/gml}geometryMember": readGeometryMember, "{http://www.opengis.net/gml}pointMember": readPointMember, "{http://www.opengis.net/gml}lineStringMember": readLineStringMember, "{http://www.opengis.net/gml}polygonMember": readPolygonMember }, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = choice<$gml2.GeometryMember | $gml2.PointMember | $gml2.LineStringMember | $gml2.PolygonMember>(children, path, { [N18]: readGeometryMember, [N19]: readPointMember, [N20]: readLineStringMember, [N21]: readPolygonMember }, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     geometryMember: v2,
     kind: "MultiGeometry",
-  };
+  });
 }
 
 function writeMultiGeometry(value: $gml2.MultiGeometry, name: string): XmlElement {
@@ -2750,30 +2886,31 @@ function readMultiGeometryProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiGeometryProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiGeometry"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N23], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiGeometry", readGeometryCollectionType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiGeometry: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N23, readGeometryCollectionType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiGeometry: v8,
     kind: "multiGeometryProperty",
-  };
+  });
 }
 
 function writeMultiGeometryProperty(value: $gml2.MultiGeometryProperty, name: string): XmlElement {
@@ -2815,18 +2952,19 @@ function readMultiLineString(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiLineString {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}lineStringMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N20], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}lineStringMember", readLineStringMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = many(children, path, N20, readLineStringMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     lineStringMember: v2,
     kind: "MultiLineString",
-  };
+  });
 }
 
 function writeMultiLineString(value: $gml2.MultiLineString, name: string): XmlElement {
@@ -2850,30 +2988,31 @@ function readMultiLineStringProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiLineStringProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiLineString"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N25], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiLineString", readMultiLineStringType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiLineString: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N25, readMultiLineStringType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiLineString: v8,
     kind: "multiLineStringProperty",
-  };
+  });
 }
 
 function writeMultiLineStringProperty(value: $gml2.MultiLineStringProperty, name: string): XmlElement {
@@ -2915,17 +3054,18 @@ function readMultiLineStringType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiLineStringType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}lineStringMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N20], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}lineStringMember", readLineStringMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = many(children, path, N20, readLineStringMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     lineStringMember: v2,
-  };
+  });
 }
 
 function writeMultiLineStringType(value: $gml2.MultiLineStringType, name: string): XmlElement {
@@ -2949,30 +3089,31 @@ function readMultiLocation(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiLocation {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiPoint"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N24], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiPoint", readMultiPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiPoint: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N24, readMultiPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiPoint: v8,
     kind: "multiLocation",
-  };
+  });
 }
 
 function writeMultiLocation(value: $gml2.MultiLocation, name: string): XmlElement {
@@ -3014,18 +3155,19 @@ function readMultiPoint(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiPoint {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}pointMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N19], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}pointMember", readPointMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = many(children, path, N19, readPointMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     pointMember: v2,
     kind: "MultiPoint",
-  };
+  });
 }
 
 function writeMultiPoint(value: $gml2.MultiPoint, name: string): XmlElement {
@@ -3049,30 +3191,31 @@ function readMultiPointProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiPointProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiPoint"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N24], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiPoint", readMultiPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiPoint: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N24, readMultiPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiPoint: v8,
     kind: "multiPointProperty",
-  };
+  });
 }
 
 function writeMultiPointProperty(value: $gml2.MultiPointProperty, name: string): XmlElement {
@@ -3114,17 +3257,18 @@ function readMultiPointType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiPointType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}pointMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N19], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}pointMember", readPointMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = many(children, path, N19, readPointMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     pointMember: v2,
-  };
+  });
 }
 
 function writeMultiPointType(value: $gml2.MultiPointType, name: string): XmlElement {
@@ -3148,18 +3292,19 @@ function readMultiPolygon(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiPolygon {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N21], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}polygonMember", readPolygonMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = many(children, path, N21, readPolygonMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     polygonMember: v2,
     kind: "MultiPolygon",
-  };
+  });
 }
 
 function writeMultiPolygon(value: $gml2.MultiPolygon, name: string): XmlElement {
@@ -3183,30 +3328,31 @@ function readMultiPolygonProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiPolygonProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiPolygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N26], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiPolygon", readMultiPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiPolygon: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N26, readMultiPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiPolygon: v8,
     kind: "multiPolygonProperty",
-  };
+  });
 }
 
 function writeMultiPolygonProperty(value: $gml2.MultiPolygonProperty, name: string): XmlElement {
@@ -3248,17 +3394,18 @@ function readMultiPolygonType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiPolygonType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}polygonMember"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N21], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = many(element, path, scope, "{http://www.opengis.net/gml}polygonMember", readPolygonMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = many(children, path, N21, readPolygonMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     polygonMember: v2,
-  };
+  });
 }
 
 function writeMultiPolygonType(value: $gml2.MultiPolygonType, name: string): XmlElement {
@@ -3282,30 +3429,31 @@ function readMultiPosition(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.MultiPosition {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}MultiPoint"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N24], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}MultiPoint", readMultiPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { MultiPoint: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N24, readMultiPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    MultiPoint: v8,
     kind: "multiPosition",
-  };
+  });
 }
 
 function writeMultiPosition(value: $gml2.MultiPosition, name: string): XmlElement {
@@ -3347,30 +3495,31 @@ function readOuterBoundaryIs(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.OuterBoundaryIs {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}LinearRing"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N22], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}LinearRing", readLinearRingType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { LinearRing: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N22, readLinearRingType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    LinearRing: v8,
     kind: "outerBoundaryIs",
-  };
+  });
 }
 
 function writeOuterBoundaryIs(value: $gml2.OuterBoundaryIs, name: string): XmlElement {
@@ -3412,20 +3561,21 @@ function readPoint(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.Point {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = one(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2 === undefined ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
+  const v2 = one(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: v2,
+    coordinates: v3,
     kind: "Point",
-  };
+  });
 }
 
 function writePoint(value: $gml2.Point, name: string): XmlElement {
@@ -3452,30 +3602,31 @@ function readPointMember(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PointMember {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Point", readPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Point: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N13, readPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Point: v8,
     kind: "pointMember",
-  };
+  });
 }
 
 function writePointMember(value: $gml2.PointMember, name: string): XmlElement {
@@ -3517,29 +3668,30 @@ function readPointMemberType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PointMemberType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Point", readPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Point: v8 }),
-  };
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N13, readPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Point: v8,
+  });
 }
 
 function writePointMemberType(value: $gml2.PointMemberType, name: string): XmlElement {
@@ -3581,30 +3733,31 @@ function readPointProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PointProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Point", readPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Point: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N13, readPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Point: v8,
     kind: "pointProperty",
-  };
+  });
 }
 
 function writePointProperty(value: $gml2.PointProperty, name: string): XmlElement {
@@ -3646,19 +3799,20 @@ function readPointType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PointType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}coord","{http://www.opengis.net/gml}coordinates"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N2, N3], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = one(element, path, scope, "{http://www.opengis.net/gml}coord", readCoordType, options);
-  const v3 = one(element, path, scope, "{http://www.opengis.net/gml}coordinates", readCoordinatesType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
-    ...(v2 === undefined ? {} : { coord: v2 }),
-    ...(v3 === undefined ? {} : { coordinates: v3 }),
-  };
+  const v2 = one(children, path, N2, readCoordType, options);
+  const v3 = one(children, path, N3, readCoordinatesType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
+    coord: v2,
+    coordinates: v3,
+  });
 }
 
 function writePointType(value: $gml2.PointType, name: string): XmlElement {
@@ -3685,20 +3839,21 @@ function readPolygon(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.Polygon {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}outerBoundaryIs","{http://www.opengis.net/gml}innerBoundaryIs"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N27, N28], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = required(one(element, path, scope, "{http://www.opengis.net/gml}outerBoundaryIs", readLinearRingMemberType, options, true), path + "/outerBoundaryIs");
-  const v3 = many(element, path, scope, "{http://www.opengis.net/gml}innerBoundaryIs", readLinearRingMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = required(one(children, path, N27, readLinearRingMemberType, options, true), path + "/outerBoundaryIs");
+  const v3 = many(children, path, N28, readLinearRingMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     outerBoundaryIs: v2,
-    ...(v3.length === 0 ? {} : { innerBoundaryIs: v3 }),
+    innerBoundaryIs: filled(v3),
     kind: "Polygon",
-  };
+  });
 }
 
 function writePolygon(value: $gml2.Polygon, name: string): XmlElement {
@@ -3725,30 +3880,31 @@ function readPolygonMember(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PolygonMember {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Polygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N17], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Polygon", readPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Polygon: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N17, readPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Polygon: v8,
     kind: "polygonMember",
-  };
+  });
 }
 
 function writePolygonMember(value: $gml2.PolygonMember, name: string): XmlElement {
@@ -3790,29 +3946,30 @@ function readPolygonMemberType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PolygonMemberType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Polygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N17], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Polygon", readPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Polygon: v8 }),
-  };
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N17, readPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Polygon: v8,
+  });
 }
 
 function writePolygonMemberType(value: $gml2.PolygonMemberType, name: string): XmlElement {
@@ -3854,30 +4011,31 @@ function readPolygonProperty(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PolygonProperty {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Polygon"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N17], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Polygon", readPolygonType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Polygon: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N17, readPolygonType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Polygon: v8,
     kind: "polygonProperty",
-  };
+  });
 }
 
 function writePolygonProperty(value: $gml2.PolygonProperty, name: string): XmlElement {
@@ -3919,19 +4077,20 @@ function readPolygonType(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.PolygonType {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}outerBoundaryIs","{http://www.opengis.net/gml}innerBoundaryIs"], ["gid","srsName"], false, options);
+    reportUnread(element, children, path, scope, [N27, N28], ["gid", "srsName"], false, options);
   }
   const v0 = attribute(element, "gid", path, scalarString, options);
   const v1 = attribute(element, "srsName", path, scalarString, options);
-  const v2 = required(one(element, path, scope, "{http://www.opengis.net/gml}outerBoundaryIs", readLinearRingMemberType, options, true), path + "/outerBoundaryIs");
-  const v3 = many(element, path, scope, "{http://www.opengis.net/gml}innerBoundaryIs", readLinearRingMemberType, options);
-  return {
-    ...(v0 === undefined ? {} : { gid: v0 }),
-    ...(v1 === undefined ? {} : { srsName: v1 }),
+  const v2 = required(one(children, path, N27, readLinearRingMemberType, options, true), path + "/outerBoundaryIs");
+  const v3 = many(children, path, N28, readLinearRingMemberType, options);
+  return defined({
+    gid: v0,
+    srsName: v1,
     outerBoundaryIs: v2,
-    ...(v3.length === 0 ? {} : { innerBoundaryIs: v3 }),
-  };
+    innerBoundaryIs: filled(v3),
+  });
 }
 
 function writePolygonType(value: $gml2.PolygonType, name: string): XmlElement {
@@ -3958,30 +4117,31 @@ function readPosition(
   scope: Scope,
   options: XmlReadOptions,
 ): $gml2.Position {
+  const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
-    reportUnread(element, path, scope, ["{http://www.opengis.net/gml}Point"], ["{http://www.w3.org/1999/xlink}type","{http://www.w3.org/1999/xlink}href","{http://www.w3.org/1999/xlink}role","{http://www.w3.org/1999/xlink}arcrole","{http://www.w3.org/1999/xlink}title","{http://www.w3.org/1999/xlink}show","{http://www.w3.org/1999/xlink}actuate","{http://www.opengis.net/gml}remoteSchema"], false, options);
+    reportUnread(element, children, path, scope, [N13], [N4, N5, N6, N7, N8, N9, N10, N11], false, options);
   }
-  const v0 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}type", path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
-  const v1 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}href", path + "/@xlink:href", scalarString, options);
-  const v2 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}role", path + "/@xlink:role", scalarString, options);
-  const v3 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}arcrole", path + "/@xlink:arcrole", scalarString, options);
-  const v4 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}title", path + "/@xlink:title", scalarString, options);
-  const v5 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}show", path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
-  const v6 = qualifiedAttribute(element, scope, "{http://www.w3.org/1999/xlink}actuate", path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
-  const v7 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}remoteSchema", path + "/@gml:remoteSchema", scalarString, options);
-  const v8 = one(element, path, scope, "{http://www.opengis.net/gml}Point", readPointType, options);
-  return {
-    ...(v0 === undefined ? {} : { type: v0 }),
-    ...(v1 === undefined ? {} : { href: v1 }),
-    ...(v2 === undefined ? {} : { role: v2 }),
-    ...(v3 === undefined ? {} : { arcrole: v3 }),
-    ...(v4 === undefined ? {} : { title: v4 }),
-    ...(v5 === undefined ? {} : { show: v5 }),
-    ...(v6 === undefined ? {} : { actuate: v6 }),
-    ...(v7 === undefined ? {} : { remoteSchema: v7 }),
-    ...(v8 === undefined ? {} : { Point: v8 }),
+  const v0 = qualifiedAttribute(element, scope, N4, path + "/@xlink:type", orAbsent(scalarEnum(["simple","extended","title","resource","locator","arc"])), options);
+  const v1 = qualifiedAttribute(element, scope, N5, path + "/@xlink:href", scalarString, options);
+  const v2 = qualifiedAttribute(element, scope, N6, path + "/@xlink:role", scalarString, options);
+  const v3 = qualifiedAttribute(element, scope, N7, path + "/@xlink:arcrole", scalarString, options);
+  const v4 = qualifiedAttribute(element, scope, N8, path + "/@xlink:title", scalarString, options);
+  const v5 = qualifiedAttribute(element, scope, N9, path + "/@xlink:show", orAbsent(scalarEnum(["new","replace","embed","other","none"])), options);
+  const v6 = qualifiedAttribute(element, scope, N10, path + "/@xlink:actuate", orAbsent(scalarEnum(["onLoad","onRequest","other","none"])), options);
+  const v7 = qualifiedAttribute(element, scope, N11, path + "/@gml:remoteSchema", scalarString, options);
+  const v8 = one(children, path, N13, readPointType, options);
+  return defined({
+    type: v0,
+    href: v1,
+    role: v2,
+    arcrole: v3,
+    title: v4,
+    show: v5,
+    actuate: v6,
+    remoteSchema: v7,
+    Point: v8,
     kind: "position",
-  };
+  });
 }
 
 function writePosition(value: $gml2.Position, name: string): XmlElement {
@@ -4023,7 +4183,7 @@ export function parseBoundedBy(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.BoundedBy {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}boundedBy", readBoundedBy, options);
+  return rootOf(xml, adapter, N29, readBoundedBy, options);
 }
 
 /** Builds a `<gml:boundedBy>` document. */
@@ -4041,7 +4201,7 @@ export function parseBox(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Box {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}Box", readBox, options);
+  return rootOf(xml, adapter, N0, readBox, options);
 }
 
 /** Builds a `<gml:Box>` document. */
@@ -4059,7 +4219,7 @@ export function parseCenterLineOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.CenterLineOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}centerLineOf", readCenterLineOf, options);
+  return rootOf(xml, adapter, N30, readCenterLineOf, options);
 }
 
 /** Builds a `<gml:centerLineOf>` document. */
@@ -4077,7 +4237,7 @@ export function parseCenterOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.CenterOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}centerOf", readCenterOf, options);
+  return rootOf(xml, adapter, N31, readCenterOf, options);
 }
 
 /** Builds a `<gml:centerOf>` document. */
@@ -4095,7 +4255,7 @@ export function parseCoord(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Coord {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}coord", readCoord, options);
+  return rootOf(xml, adapter, N2, readCoord, options);
 }
 
 /** Builds a `<gml:coord>` document. */
@@ -4113,7 +4273,7 @@ export function parseCoordinates(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Coordinates {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}coordinates", readCoordinates, options);
+  return rootOf(xml, adapter, N3, readCoordinates, options);
 }
 
 /** Builds a `<gml:coordinates>` document. */
@@ -4131,7 +4291,7 @@ export function parseCoverage(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Coverage {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}coverage", readCoverage, options);
+  return rootOf(xml, adapter, N32, readCoverage, options);
 }
 
 /** Builds a `<gml:coverage>` document. */
@@ -4149,7 +4309,7 @@ export function parseEdgeOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.EdgeOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}edgeOf", readEdgeOf, options);
+  return rootOf(xml, adapter, N33, readEdgeOf, options);
 }
 
 /** Builds a `<gml:edgeOf>` document. */
@@ -4167,7 +4327,7 @@ export function parseExtentOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.ExtentOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}extentOf", readExtentOf, options);
+  return rootOf(xml, adapter, N34, readExtentOf, options);
 }
 
 /** Builds a `<gml:extentOf>` document. */
@@ -4185,7 +4345,7 @@ export function parseFeatureMember(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.FeatureMember {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}featureMember", readFeatureMember, options);
+  return rootOf(xml, adapter, N35, readFeatureMember, options);
 }
 
 /** Builds a `<gml:featureMember>` document. */
@@ -4203,7 +4363,7 @@ export function parseGeometryMember(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.GeometryMember {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}geometryMember", readGeometryMember, options);
+  return rootOf(xml, adapter, N18, readGeometryMember, options);
 }
 
 /** Builds a `<gml:geometryMember>` document. */
@@ -4221,7 +4381,7 @@ export function parseGeometryProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.GeometryProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}geometryProperty", readGeometryProperty, options);
+  return rootOf(xml, adapter, N36, readGeometryProperty, options);
 }
 
 /** Builds a `<gml:geometryProperty>` document. */
@@ -4239,7 +4399,7 @@ export function parseInnerBoundaryIs(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.InnerBoundaryIs {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}innerBoundaryIs", readInnerBoundaryIs, options);
+  return rootOf(xml, adapter, N28, readInnerBoundaryIs, options);
 }
 
 /** Builds a `<gml:innerBoundaryIs>` document. */
@@ -4257,7 +4417,7 @@ export function parseLinearRing(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.LinearRing {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}LinearRing", readLinearRing, options);
+  return rootOf(xml, adapter, N22, readLinearRing, options);
 }
 
 /** Builds a `<gml:LinearRing>` document. */
@@ -4275,7 +4435,7 @@ export function parseLineString(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.LineString {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}LineString", readLineString, options);
+  return rootOf(xml, adapter, N12, readLineString, options);
 }
 
 /** Builds a `<gml:LineString>` document. */
@@ -4293,7 +4453,7 @@ export function parseLineStringMember(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.LineStringMember {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}lineStringMember", readLineStringMember, options);
+  return rootOf(xml, adapter, N20, readLineStringMember, options);
 }
 
 /** Builds a `<gml:lineStringMember>` document. */
@@ -4311,7 +4471,7 @@ export function parseLineStringProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.LineStringProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}lineStringProperty", readLineStringProperty, options);
+  return rootOf(xml, adapter, N37, readLineStringProperty, options);
 }
 
 /** Builds a `<gml:lineStringProperty>` document. */
@@ -4329,7 +4489,7 @@ export function parseLocation(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Location {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}location", readLocation, options);
+  return rootOf(xml, adapter, N38, readLocation, options);
 }
 
 /** Builds a `<gml:location>` document. */
@@ -4347,7 +4507,7 @@ export function parseMultiCenterLineOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiCenterLineOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiCenterLineOf", readMultiCenterLineOf, options);
+  return rootOf(xml, adapter, N39, readMultiCenterLineOf, options);
 }
 
 /** Builds a `<gml:multiCenterLineOf>` document. */
@@ -4365,7 +4525,7 @@ export function parseMultiCenterOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiCenterOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiCenterOf", readMultiCenterOf, options);
+  return rootOf(xml, adapter, N40, readMultiCenterOf, options);
 }
 
 /** Builds a `<gml:multiCenterOf>` document. */
@@ -4383,7 +4543,7 @@ export function parseMultiCoverage(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiCoverage {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiCoverage", readMultiCoverage, options);
+  return rootOf(xml, adapter, N41, readMultiCoverage, options);
 }
 
 /** Builds a `<gml:multiCoverage>` document. */
@@ -4401,7 +4561,7 @@ export function parseMultiEdgeOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiEdgeOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiEdgeOf", readMultiEdgeOf, options);
+  return rootOf(xml, adapter, N42, readMultiEdgeOf, options);
 }
 
 /** Builds a `<gml:multiEdgeOf>` document. */
@@ -4419,7 +4579,7 @@ export function parseMultiExtentOf(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiExtentOf {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiExtentOf", readMultiExtentOf, options);
+  return rootOf(xml, adapter, N43, readMultiExtentOf, options);
 }
 
 /** Builds a `<gml:multiExtentOf>` document. */
@@ -4437,7 +4597,7 @@ export function parseMultiGeometry(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiGeometry {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}MultiGeometry", readMultiGeometry, options);
+  return rootOf(xml, adapter, N23, readMultiGeometry, options);
 }
 
 /** Builds a `<gml:MultiGeometry>` document. */
@@ -4455,7 +4615,7 @@ export function parseMultiGeometryProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiGeometryProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiGeometryProperty", readMultiGeometryProperty, options);
+  return rootOf(xml, adapter, N44, readMultiGeometryProperty, options);
 }
 
 /** Builds a `<gml:multiGeometryProperty>` document. */
@@ -4473,7 +4633,7 @@ export function parseMultiLineString(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiLineString {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}MultiLineString", readMultiLineString, options);
+  return rootOf(xml, adapter, N25, readMultiLineString, options);
 }
 
 /** Builds a `<gml:MultiLineString>` document. */
@@ -4491,7 +4651,7 @@ export function parseMultiLineStringProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiLineStringProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiLineStringProperty", readMultiLineStringProperty, options);
+  return rootOf(xml, adapter, N45, readMultiLineStringProperty, options);
 }
 
 /** Builds a `<gml:multiLineStringProperty>` document. */
@@ -4509,7 +4669,7 @@ export function parseMultiLocation(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiLocation {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiLocation", readMultiLocation, options);
+  return rootOf(xml, adapter, N46, readMultiLocation, options);
 }
 
 /** Builds a `<gml:multiLocation>` document. */
@@ -4527,7 +4687,7 @@ export function parseMultiPoint(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiPoint {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}MultiPoint", readMultiPoint, options);
+  return rootOf(xml, adapter, N24, readMultiPoint, options);
 }
 
 /** Builds a `<gml:MultiPoint>` document. */
@@ -4545,7 +4705,7 @@ export function parseMultiPointProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiPointProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiPointProperty", readMultiPointProperty, options);
+  return rootOf(xml, adapter, N47, readMultiPointProperty, options);
 }
 
 /** Builds a `<gml:multiPointProperty>` document. */
@@ -4563,7 +4723,7 @@ export function parseMultiPolygon(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiPolygon {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}MultiPolygon", readMultiPolygon, options);
+  return rootOf(xml, adapter, N26, readMultiPolygon, options);
 }
 
 /** Builds a `<gml:MultiPolygon>` document. */
@@ -4581,7 +4741,7 @@ export function parseMultiPolygonProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiPolygonProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiPolygonProperty", readMultiPolygonProperty, options);
+  return rootOf(xml, adapter, N48, readMultiPolygonProperty, options);
 }
 
 /** Builds a `<gml:multiPolygonProperty>` document. */
@@ -4599,7 +4759,7 @@ export function parseMultiPosition(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.MultiPosition {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}multiPosition", readMultiPosition, options);
+  return rootOf(xml, adapter, N49, readMultiPosition, options);
 }
 
 /** Builds a `<gml:multiPosition>` document. */
@@ -4617,7 +4777,7 @@ export function parseOuterBoundaryIs(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.OuterBoundaryIs {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}outerBoundaryIs", readOuterBoundaryIs, options);
+  return rootOf(xml, adapter, N27, readOuterBoundaryIs, options);
 }
 
 /** Builds a `<gml:outerBoundaryIs>` document. */
@@ -4635,7 +4795,7 @@ export function parsePoint(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Point {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}Point", readPoint, options);
+  return rootOf(xml, adapter, N13, readPoint, options);
 }
 
 /** Builds a `<gml:Point>` document. */
@@ -4653,7 +4813,7 @@ export function parsePointMember(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.PointMember {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}pointMember", readPointMember, options);
+  return rootOf(xml, adapter, N19, readPointMember, options);
 }
 
 /** Builds a `<gml:pointMember>` document. */
@@ -4671,7 +4831,7 @@ export function parsePointProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.PointProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}pointProperty", readPointProperty, options);
+  return rootOf(xml, adapter, N50, readPointProperty, options);
 }
 
 /** Builds a `<gml:pointProperty>` document. */
@@ -4689,7 +4849,7 @@ export function parsePolygon(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Polygon {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}Polygon", readPolygon, options);
+  return rootOf(xml, adapter, N17, readPolygon, options);
 }
 
 /** Builds a `<gml:Polygon>` document. */
@@ -4707,7 +4867,7 @@ export function parsePolygonMember(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.PolygonMember {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}polygonMember", readPolygonMember, options);
+  return rootOf(xml, adapter, N21, readPolygonMember, options);
 }
 
 /** Builds a `<gml:polygonMember>` document. */
@@ -4725,7 +4885,7 @@ export function parsePolygonProperty(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.PolygonProperty {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}polygonProperty", readPolygonProperty, options);
+  return rootOf(xml, adapter, N51, readPolygonProperty, options);
 }
 
 /** Builds a `<gml:polygonProperty>` document. */
@@ -4743,7 +4903,7 @@ export function parsePosition(
   adapter: XmlAdapter,
   options: XmlReadOptions = {},
 ): $gml2.Position {
-  return rootOf(xml, adapter, "{http://www.opengis.net/gml}position", readPosition, options);
+  return rootOf(xml, adapter, N52, readPosition, options);
 }
 
 /** Builds a `<gml:position>` document. */
