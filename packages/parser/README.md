@@ -125,6 +125,27 @@ const document = parseGml(xml, fastXmlParserAdapter, {
 `onReport` also works without `errors`. It is told of everything in the document
 that is not in the result.
 
+## Errors of a service
+
+A Web Feature Service that cannot answer sends a report of what went wrong, often
+with the HTTP status 200. `parseGml` throws a `ServiceExceptionError` for it:
+
+```ts
+import { parseGml, ServiceExceptionError } from "@gml-ts/parser";
+
+try {
+  parseGml(xml, fastXmlParserAdapter);
+} catch (error) {
+  if (error instanceof ServiceExceptionError) {
+    error.exceptions; // [{ code: "InvalidParameterValue", locator: "typeNames", texts: ["..."] }]
+  }
+}
+```
+
+It knows the `<ows:ExceptionReport>` of WFS 1.1 and later and the
+`<ServiceExceptionReport>` of WFS 1.0. `{ serviceExceptions: "feature" }` reads them
+as a feature.
+
 ## Coordinates
 
 The numbers stay as they are in the document. `parseCoordinates` reads the text of

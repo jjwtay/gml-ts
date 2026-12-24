@@ -47,7 +47,8 @@ export function detectGmlVersion(xml: string, adapter: XmlAdapter): GmlVersion {
  * @param options - The version, and how a document that is not valid GML is read.
  * @returns The document with its version.
  * @throws `XmlDataError` from `@xmlez/adapter` when a geometry does not fit the
- * types, a `TypeError` when the options make no sense, and what the adapter
+ * types, a {@link ServiceExceptionError} for the error report of a service, a
+ * `TypeError` when the options make no sense, and what the adapter
  * throws when `xml` is not well-formed.
  *
  * @example

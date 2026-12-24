@@ -22,6 +22,7 @@ import {
   XSI_NAMESPACE,
 } from "../namespaces.js";
 import { defaultReadOptions, xmlReadOptions } from "../read-options.js";
+import { ServiceExceptionError } from "../service-exception.js";
 import { type Codec, geometryCodec, type VersionSupport } from "../support.js";
 import { attributesOf, type Located, locateChildren, locateRoot, textOf } from "./element.js";
 import {
@@ -33,6 +34,7 @@ import {
 } from "./geometry-elements.js";
 import { standalone, withScope } from "./raw.js";
 import type { Scope } from "./scope.js";
+import { serviceExceptionsOf } from "./service-exception.js";
 
 interface Context<V extends GmlVersion> extends GeometryElements {
   readonly support: VersionSupport<V>;
@@ -421,6 +423,11 @@ export function readXml<V extends GmlVersion>(
     features: new WeakMap(),
   };
   const root = locateRoot(document[0], baseScope(options, support.namespace), aliases);
+  const exceptions =
+    options.serviceExceptions === "feature" ? undefined : serviceExceptionsOf(root, aliases);
+  if (exceptions !== undefined) {
+    throw new ServiceExceptionError(exceptions);
+  }
   const content = readContent(root, context);
   return {
     content,

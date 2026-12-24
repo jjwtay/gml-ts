@@ -298,6 +298,15 @@ export interface ParseGmlVersionOptions {
    */
   readonly errors?: "throw" | "report";
   /**
+   * What happens with a document that is the error report of a service, such as
+   * an `<ows:ExceptionReport>`, and not GML. `"throw"` throws a
+   * {@link ServiceExceptionError}, whatever `errors` is. `"feature"` reads the
+   * report as a feature.
+   *
+   * @defaultValue `"throw"`
+   */
+  readonly serviceExceptions?: "throw" | "feature";
+  /**
    * Is called for all that the document has and the result does not.
    * `errors: "report"` needs it.
    */

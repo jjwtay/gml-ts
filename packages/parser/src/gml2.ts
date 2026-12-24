@@ -16,6 +16,8 @@ export { featuresOf } from "./internal/features-of.js";
 export type { VisitedFeature } from "./internal/features-of.js";
 export { buildGml, parseGml } from "./internal/gml2.js";
 export { defaultReadOptions, strictReadOptions } from "./internal/read-options.js";
+export { ServiceExceptionError } from "./internal/service-exception.js";
+export type { ServiceException } from "./internal/service-exception.js";
 export { parseSrsName } from "./internal/srs-name.js";
 export type { SrsName } from "./internal/srs-name.js";
 export type {
