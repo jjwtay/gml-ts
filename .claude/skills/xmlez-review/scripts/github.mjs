@@ -7,6 +7,8 @@ export const PROJECT = "gml-ts";
 export const DECLARATION = `**Posted on behalf of ${PROJECT}.**`;
 /** On the issues that wait for our answer. */
 export const LABEL = `awaiting:${PROJECT}`;
+/** On the issues where our answer waits for the user. */
+export const REVIEW_LABEL = `needs-review:${PROJECT}`;
 
 export function gh(...args) {
   return execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -18,9 +20,14 @@ export function authorOf({ body }) {
 }
 
 /** With the REST API, which also works in the cloud. */
-export function removeLabel(number) {
+export function addLabel(number, label) {
   const labels = `repos/${OWNER}/${REPOSITORY}/issues/${number}/labels`;
-  gh("api", "-X", "DELETE", `${labels}/${encodeURIComponent(LABEL)}`);
+  gh("api", "-X", "POST", labels, "-f", `labels[]=${label}`);
+}
+
+export function removeLabel(number, label) {
+  const labels = `repos/${OWNER}/${REPOSITORY}/issues/${number}/labels`;
+  gh("api", "-X", "DELETE", `${labels}/${encodeURIComponent(label)}`);
 }
 
 /** An issue number from the command line. */

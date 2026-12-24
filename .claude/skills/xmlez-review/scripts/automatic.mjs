@@ -8,14 +8,17 @@
  *
  * `post` takes `--dry-run`. It refuses when the label is gone, when the text or a comment
  * of xmlez changed after `show`, when gml-ts answered after the label was added, or when
- * this version has an automatic answer already.
+ * this version has an automatic answer already. It also refuses a sign-off that needs the
+ * user: that is posted as a recommendation, and gets the label for the user instead.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import process from "node:process";
 import { parseArgs } from "node:util";
 
+import { objectionOf, RECOMMENDATION, SIGN_OFF } from "./effects.mjs";
 import {
+  addLabel,
   authorOf,
   DECLARATION,
   gh,
@@ -25,6 +28,7 @@ import {
   PROJECT,
   removeLabel,
   REPOSITORY,
+  REVIEW_LABEL,
 } from "./github.mjs";
 
 const NOTICE = "_Automatic review: nobody read it before it was posted._";
@@ -117,6 +121,16 @@ function show(number) {
   }
 }
 
+/** What is wrong with the verdict, if anything. */
+function verdictObstacleOf(line, answer) {
+  const isRecommendation = RECOMMENDATION.test(line);
+  if (!VERDICT.test(line) && !isRecommendation) {
+    return "the third line has to start with a verdict in bold, or with a recommendation";
+  }
+  const objection = isRecommendation || SIGN_OFF.test(line) ? objectionOf(answer) : undefined;
+  return objection?.isIncomplete || !isRecommendation ? objection?.reason : undefined;
+}
+
 function post(number, file, version, isDryRun) {
   const answer = readFileSync(file, "utf8").trim();
   const [first, ...rest] = answer.split(/\r?\n/).filter((line) => line.trim() !== "");
@@ -124,22 +138,29 @@ function post(number, file, version, isDryRun) {
   const obstacle =
     (first !== DECLARATION && `the first line has to be ${DECLARATION}`) ||
     (rest[0] !== NOTICE && `the second line has to be ${NOTICE}`) ||
-    (!VERDICT.test(rest[1] ?? "") && "the third line has to start with a verdict in bold") ||
+    verdictObstacleOf(rest[1] ?? "", answer) ||
     obstacleOf(loaded) ||
     (loaded.version !== version && `the issue changed: its version is ${loaded.version} now`);
   if (obstacle) {
     console.error(`Not posted: ${obstacle}`);
     process.exit(1);
   }
+  const isRecommendation = RECOMMENDATION.test(rest[1]);
   if (isDryRun) {
-    console.log(`Would post ${file} on #${number}, and remove ${LABEL}`);
+    const added = isRecommendation ? `, add ${REVIEW_LABEL}` : "";
+    console.log(`Would post ${file} on #${number}${added}, and remove ${LABEL}`);
     return;
   }
   const body = `body=${answer}\n\n${markerOf(version)}`;
   console.log(
     JSON.parse(gh("api", "-X", "POST", `${ISSUES}/${number}/comments`, "-f", body)).html_url,
   );
-  removeLabel(number);
+  if (isRecommendation) {
+    addLabel(number, REVIEW_LABEL);
+  } else if (loaded.issue.labels.some(({ name }) => name === REVIEW_LABEL)) {
+    removeLabel(number, REVIEW_LABEL);
+  }
+  removeLabel(number, LABEL);
 }
 
 const { values, positionals } = parseArgs({
