@@ -59,7 +59,7 @@
     "@gml-ts/gml2": "0.4.0",
     "@gml-ts/gml31": "0.4.0",
     "@gml-ts/gml32": "0.4.0",
-    "@xmlez/adapter": "^0.14.0"
+    "@xmlez/adapter": "^0.15.0"
   },
   "engines": {
     "node": ">=20"
