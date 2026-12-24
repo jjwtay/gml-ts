@@ -132,6 +132,8 @@ _Automatic review: nobody read it before it was posted._
 
 When the verdict depends on something that only xmlez can answer, the third line starts with `**Question.**` instead, and the list of effects can be left out. It is not a sign-off, and xmlez adds the label again when it has answered.
 
+Write no verdict in bold anywhere else in the answer, since xmlez could take it for ours: the script refuses it.
+
 When it is a sign-off that needs the user, the third line is this instead, with the rest of the answer as usual:
 
 ```markdown

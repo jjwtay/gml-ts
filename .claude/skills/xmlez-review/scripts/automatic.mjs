@@ -33,6 +33,8 @@ import {
 
 const NOTICE = "_Automatic review: nobody read it before it was posted._";
 const VERDICT = /^\*\*(Sign off with changes|Sign off|Reject|Question)\b/;
+/** Anywhere in a text, since others can take it for the verdict. */
+const BOLD_VERDICT = /\*\*(sign off|reject)\b/i;
 const ISSUES = `repos/${OWNER}/${REPOSITORY}/issues`;
 
 function read(path) {
@@ -134,6 +136,10 @@ function verdictObstacleOf(line, answer) {
   const isRecommendation = RECOMMENDATION.test(line);
   if (!VERDICT.test(line) && !isRecommendation) {
     return "the third line has to start with a verdict or Question in bold, or with a recommendation";
+  }
+  // Without the stars that the line itself starts with.
+  if (BOLD_VERDICT.test(answer.slice(answer.indexOf(line) + 2))) {
+    return "only the third line can have a verdict in bold";
   }
   const objection = isRecommendation || SIGN_OFF.test(line) ? objectionOf(answer) : undefined;
   return objection?.isIncomplete || !isRecommendation ? objection?.reason : undefined;
