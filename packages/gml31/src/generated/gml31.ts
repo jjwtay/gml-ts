@@ -5277,8 +5277,6 @@ export interface AbstractMetaDataType {
    * @xmlNamespace http://www.opengis.net/gml gml
    */
   readonly id?: string;
-  /** @xmlText */
-  readonly value?: string;
 }
 
 /**

@@ -34,6 +34,5 @@ These differ from them:
 
 - The `srsName` of `MultiPoint` and the other collections is optional in GML 2.
   The schema requires it, and many files do not have it.
-- A `gml:GenericMetaData` can have text between its elements. In GML 3.2 it is
-  kept in its place, in `content`. In GML 3.1 all of the text is in `value`, and
-  is written before the elements.
+- A `gml:GenericMetaData` can have text between its elements. It is kept in its
+  place, in `content`.

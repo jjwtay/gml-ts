@@ -41,7 +41,7 @@
   },
   "dependencies": {
     "@types/geojson": "^7946.0.16",
-    "@xmlez/adapter": "^0.13.0"
+    "@xmlez/adapter": "^0.14.0"
   },
   "peerDependencies": {
     "@gml-ts/parser": "^0.3.0"
