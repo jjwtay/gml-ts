@@ -41,14 +41,15 @@ describe("the entry point of each version", () => {
     expect(gml32.parsePoint(built, fastXmlParserAdapter)).toEqual(point);
   });
 
-  it("keeps the text of generic metadata: in its place in GML 3.2, and first in GML 3.1", () => {
+  it("keeps the text of generic metadata in its place", () => {
     const in32 = metadata("http://www.opengis.net/gml/3.2");
     const parsed32 = gml32.parseGenericMetaData(in32, fastXmlParserAdapter);
     expect(gml32.buildGenericMetaData(parsed32, fastXmlParserAdapter)).toContain(">a<b/>c</");
     const in31 = metadata("http://www.opengis.net/gml");
     const parsed31 = gml31.parseGenericMetaData(in31, fastXmlParserAdapter);
-    expect(parsed31.value).toBe("ac");
-    expect(gml31.buildGenericMetaData(parsed31, fastXmlParserAdapter)).toContain(">ac<b/></");
+    expect(parsed31.content).toHaveLength(3);
+    expect(parsed31).not.toHaveProperty("value");
+    expect(gml31.buildGenericMetaData(parsed31, fastXmlParserAdapter)).toContain(">a<b/>c</");
   });
 
   it("does not read an element in the namespace of another version", () => {

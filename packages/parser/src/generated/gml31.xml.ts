@@ -322,18 +322,6 @@ function unlessEmpty<T>(
   };
 }
 
-function optionalText<T>(
-  element: XmlElement,
-  path: string,
-  read: Scalar<T>,
-  options: XmlReadOptions,
-): T | undefined {
-  const text = textOf(element);
-  return text === ""
-    ? undefined
-    : kept((inner) => read(text, path, inner), path, undefined, options)[0];
-}
-
 function scalarElement<T>(read: Scalar<T>): Read<T> {
   return (element, path, scope, options) => {
     const value = read(textOf(element), path, options);
@@ -16494,12 +16482,10 @@ function readGenericMetaData(
     reportUnread(element, path, scope, "any", ["{http://www.opengis.net/gml}id"], true, options);
   }
   const v0 = qualifiedAttribute(element, scope, "{http://www.opengis.net/gml}id", path + "/@gml:id", scalarString, options);
-  const v1 = optionalText(element, path, scalarString, options);
-  const v2 = rawChildren(element, scope, [], false, options);
+  const v1 = rawChildren(element, scope, [], true, options);
   return {
     ...(v0 === undefined ? {} : { id: v0 }),
-    ...(v1 === undefined ? {} : { value: v1 }),
-    ...(v2.length === 0 ? {} : { content: v2 }),
+    ...(v1.length === 0 ? {} : { content: v1 }),
     kind: "GenericMetaData",
   };
 }
@@ -16507,9 +16493,6 @@ function readGenericMetaData(
 function writeGenericMetaData(value: $gml31.GenericMetaData, name: string): XmlElement {
   const attributes: Record<string, string> = {};
   const children: XmlNode[] = [];
-  if (value.value !== undefined) {
-    children.push(...textNodes(String(value.value)));
-  }
   if (value.id !== undefined) {
     attributes["gml:id"] = String(value.id);
   }
