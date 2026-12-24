@@ -1,0 +1,22 @@
+{
+  "compared": {
+    "ol": "OpenLayers, the most used one. Has a DOM, so it runs with jsdom",
+    "@loaders.gl/ogc": "The GMLLoader of loaders.gl. Also needs @loaders.gl/core of the same version, and apache-arrow",
+    "@npm9912/s-gml": "The closest in scope: also streams, coverages and validation",
+    "gml2geojson": "Small converter",
+    "@mesmon/gml2geojson": "Small converter",
+    "geojson-to-gml-3": "Only writes GML",
+    "@terrestris/ogc-schemas": "Mappings for Jsonix, which has the whole model of GML. Only in the round trip"
+  },
+  "leftOut": {
+    "@loaders.gl/wms": "Has the same GML parser as @loaders.gl/ogc",
+    "@camptocamp/ogc-client": "Talks to services, and does not convert the geometries of GML",
+    "@rodeo.build/citygml": "Reads CityGML only",
+    "@miikad/aixm-reader": "Reads AIXM only",
+    "geostyler-wfs-parser": "Reads the schema of a WFS for styles",
+    "parse-gml-polygon": "Reads one polygon only. Not scored",
+    "geography-markup-language": "Reads single geometries only. Tried by hand, not scored",
+    "@permettezmoideconstruire/gml-to-geojson": "Reads single geometries only. Not scored",
+    "parser-gml": "Small converter. Not scored yet"
+  }
+}
