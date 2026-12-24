@@ -5,8 +5,10 @@ import type { Position as GeoJsonPosition, Geometry } from "geojson";
 import type { SystemOf } from "../reference-systems.js";
 import { closed, counterclockwise, MIN_RING } from "../ring.js";
 import { arcLine } from "./arcs.js";
+import { centerArcLine } from "./center-arcs.js";
 import {
   type Bounds,
+  type GeographicOrder,
   inherit,
   type Inherited,
   type PositionReader,
@@ -25,6 +27,7 @@ export interface GeometryOptions {
   readonly find: FindGeometry;
   readonly project: Project;
   readonly systemOf: SystemOf;
+  readonly orderOf: GeographicOrder;
   /** How many lines a circle is made of. */
   readonly arcSegments: number;
 }
@@ -76,6 +79,7 @@ export function geometryConverter({
   find,
   project,
   systemOf,
+  orderOf,
   arcSegments,
 }: GeometryOptions): ConvertGeometry {
   /** The geometries in a property: those written there, or the one that it links to. */
@@ -96,7 +100,35 @@ export function geometryConverter({
   const all = (...holders: readonly (Shape | readonly Shape[] | undefined)[]): Shape[] =>
     holders.flatMap(listOf).flatMap(follow);
 
+  function centerArc(segment: Shape, state: State): Position[] {
+    const order = orderOf(state.srsName);
+    if (order === undefined) {
+      throw new CoordinatesError(
+        `<gml:${segment.kind}> can only be converted in WGS 84 and systems like it, not in "${state.srsName ?? ""}"`,
+      );
+    }
+    const points = all(segment.pointProperty, segment.pointRep);
+    const holders = [segment, segment.posList, ...listOf(segment.pos), ...points].concat(
+      points.flatMap(({ pos }) => listOf(pos)),
+    );
+    if (holders.some((holder) => (holder?.srsName ?? state.srsName) !== state.srsName)) {
+      throw new CoordinatesError(
+        "the center of an arc has another reference system than its curve",
+      );
+    }
+    const [center, ...more] = [segment, ...points].flatMap((shape) =>
+      positionsOf(shape, state, reader),
+    );
+    if (center === undefined || more.length > 0) {
+      throw new CoordinatesError("an arc needs one center");
+    }
+    return centerArcLine(segment, center, order, arcSegments);
+  }
+
   function segmentLine(segment: Shape, state: State): Position[] {
+    if (segment.kind === "ArcByCenterPoint" || segment.kind === "CircleByCenterPoint") {
+      return centerArc(segment, state);
+    }
     const positions = positionsOf(segment, state, reader);
     switch (segment.kind) {
       case "LineStringSegment":

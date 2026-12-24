@@ -2,6 +2,7 @@
  * The geometries of all versions as one type. They have the same structure, and
  * differ in the names of the properties that hold other geometries.
  */
+import type { Measure } from "./measures.js";
 
 type Many = Shape | readonly Shape[];
 
@@ -38,6 +39,12 @@ export interface Shape {
   readonly trianglePatches?: Shape;
   readonly baseCurve?: Shape;
   readonly baseSurface?: Shape;
+
+  readonly pointProperty?: Shape;
+  readonly pointRep?: Shape;
+  readonly radius?: Measure;
+  readonly startAngle?: Measure;
+  readonly endAngle?: Measure;
 
   readonly pointMember?: readonly Shape[];
   readonly pointMembers?: Shape;

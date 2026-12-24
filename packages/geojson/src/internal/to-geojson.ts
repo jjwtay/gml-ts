@@ -14,7 +14,7 @@ import { referenceSystems } from "./reference-systems.js";
 import { geometryConverter } from "./to/geometry.js";
 import { geometryFinder } from "./to/index-geometries.js";
 import { mainGeometry } from "./to/main-geometry.js";
-import { type Bounds, projection } from "./to/positions.js";
+import { type Bounds, geographicOrder, projection } from "./to/positions.js";
 import { addedTo, type GeometryValue, propertiesOf } from "./to/properties.js";
 
 type GeoJsonFeature = Feature<Geometry | null, GmlProperties>;
@@ -45,7 +45,8 @@ function boundsOf(boundedBy: GmlBoundedBy | undefined, outer: Bounds): Bounds {
  * first are turned around, going by the `srsName`. For reference systems with
  * other coordinates give `reproject`.
  *
- * Arcs are written as lines, and solids as the polygons of their surface. Links
+ * Arcs are written as lines, those given by their center only in WGS 84 and the
+ * systems close to it, and solids as the polygons of their surface. Links
  * to other geometries of the document are followed. Attributes of properties,
  * such as `uom`, are left out; a function as `values` can keep them.
  *
@@ -83,6 +84,7 @@ export function toGeoJson(
     find: geometryFinder(document),
     project: projection(options, systemOf),
     systemOf,
+    orderOf: geographicOrder(options, systemOf),
     arcSegments,
   });
 
