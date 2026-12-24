@@ -1,16 +1,10 @@
 /** The positions that a geometry has, and their conversion to those of GeoJSON. */
-import {
-  CoordinatesError,
-  parseCoordinates,
-  parsePosList,
-  parseSrsName,
-  type Position,
-} from "@gml-ts/parser";
+import { CoordinatesError, parseCoordinates, parsePosList, type Position } from "@gml-ts/parser";
 import type { Position as GeoJsonPosition } from "geojson";
 
 import type { ToGeoJsonOptions } from "../../types.js";
-import { dimensionOf, isLikeWgs84, unknownOrder } from "../reference-systems.js";
-import { heldBy, listOf, type Shape } from "./shape.js";
+import { type SystemOf, unknownOrder } from "../reference-systems.js";
+import { listOf, type Shape } from "./shape.js";
 
 /** What the bounds of a feature or collection say about the geometries in it. */
 export interface Bounds {
@@ -57,10 +51,19 @@ function guessDimension(length: number, { srsName, bounds }: Inherited): number 
   return length % 2 !== 0 && length % 3 === 0 ? 3 : 2;
 }
 
-function ofPosList(list: Shape, inherited: Inherited): Position[] {
+/** What it takes to read the positions of a document. */
+export interface PositionReader {
+  /** The geometries in a property. */
+  readonly follow: (holder: Shape) => readonly Shape[];
+  readonly systemOf: SystemOf;
+}
+
+function ofPosList(list: Shape, inherited: Inherited, systemOf: SystemOf): Position[] {
   const numbers = numbersOf(list);
   const inside = inherit(list, inherited);
-  const dimension = inside.dimension ?? dimensionOf(inside.srsName);
+  const { srsName } = inside;
+  const dimension =
+    inside.dimension ?? (srsName === undefined ? undefined : systemOf(srsName).dimension);
   return parsePosList(numbers, dimension ?? guessDimension(numbers.length, inside));
 }
 
@@ -69,12 +72,12 @@ function ofCoord({ X, Y, Z }: Shape): Position {
 }
 
 /** A `<pos>`, a `<coord>`, or a property with a point. */
-function ofItem(item: Shape, inherited: Inherited, follow: (holder: Shape) => readonly Shape[]) {
+function ofItem(item: Shape, inherited: Inherited, reader: PositionReader) {
   if (item.kind === "coord") {
     return [ofCoord(item)];
   }
   return item.value === undefined
-    ? follow(item).flatMap((point) => positionsOf(point, inherited, follow))
+    ? reader.follow(item).flatMap((point) => positionsOf(point, inherited, reader))
     : [numbersOf(item)];
 }
 
@@ -82,14 +85,14 @@ function ofItem(item: Shape, inherited: Inherited, follow: (holder: Shape) => re
 export function positionsOf(
   shape: Shape,
   inherited: Inherited,
-  follow: (holder: Shape) => readonly Shape[] = heldBy,
+  reader: PositionReader,
 ): Position[] {
   const { posList, items = [], pos, coordinates, coord } = shape;
   const inside = inherit(shape, inherited);
   const positions = [
-    ...items.flatMap((item) => ofItem(item, inside, follow)),
+    ...items.flatMap((item) => ofItem(item, inside, reader)),
     ...listOf(pos).map(numbersOf),
-    ...(posList === undefined ? [] : ofPosList(posList, inside)),
+    ...(posList === undefined ? [] : ofPosList(posList, inside, reader.systemOf)),
     ...(typeof coordinates?.value === "string"
       ? parseCoordinates({ ...coordinates, value: coordinates.value })
       : []),
@@ -108,32 +111,19 @@ export function positionsOf(
 /** The largest latitude. Programs round one at the pole to a little more. */
 const MAX_LATITUDE = 90.01;
 
-/**
- * The order of the axes of `srsName`, which can be unknown. Without a reference
- * system it is that of GeoJSON.
- */
-function axisOrderOf(srsName: string | undefined): "xy" | "yx" | undefined {
-  return srsName === undefined ? "xy" : parseSrsName(srsName)?.axisOrder;
-}
-
 /** The conversion of positions that the options ask for. */
-export function projection({ axisOrder = "auto", reproject }: ToGeoJsonOptions): Project {
-  // The same few names come with every position.
-  const orders = new Map<string | undefined, "xy" | "yx" | undefined>();
-  function orderOf(srsName: string | undefined): "xy" | "yx" | undefined {
-    if (axisOrder !== "auto") {
-      return axisOrder;
-    }
-    if (!orders.has(srsName)) {
-      orders.set(srsName, axisOrderOf(srsName));
-    }
-    return orders.get(srsName);
-  }
+export function projection(
+  { axisOrder = "auto", reproject }: ToGeoJsonOptions,
+  systemOf: SystemOf,
+): Project {
   return (position, srsName) => {
-    const order = orderOf(srsName);
+    const system = srsName === undefined ? undefined : systemOf(srsName);
+    // Without a reference system the order is that of GeoJSON.
+    const known = system === undefined ? "xy" : system.axisOrder;
+    const order = axisOrder === "auto" ? known : axisOrder;
     const [first = 0, second = 0, ...rest] = position;
     const xy = order === "yx" ? [second, first, ...rest] : [first, second, ...rest];
-    if (reproject === undefined && srsName !== undefined && !isLikeWgs84(srsName)) {
+    if (reproject === undefined && system?.isLikeWgs84 === false) {
       throw new CoordinatesError(
         `"${srsName}" does not have the coordinates of GeoJSON: give the option reproject`,
       );

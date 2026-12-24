@@ -10,6 +10,7 @@ import {
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 
 import type { GmlProperties, ToGeoJsonOptions, ToGeoJsonReport } from "../types.js";
+import { referenceSystems } from "./reference-systems.js";
 import { geometryConverter } from "./to/geometry.js";
 import { geometryFinder } from "./to/index-geometries.js";
 import { mainGeometry } from "./to/main-geometry.js";
@@ -77,9 +78,11 @@ export function toGeoJson(
   if (errors === "report" && onReport === undefined) {
     throw new TypeError('errors: "report" needs the option onReport');
   }
+  const systemOf = referenceSystems();
   const convert = geometryConverter({
     find: geometryFinder(document),
-    project: projection(options),
+    project: projection(options, systemOf),
+    systemOf,
     arcSegments,
   });
 
