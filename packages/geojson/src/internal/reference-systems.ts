@@ -1,5 +1,5 @@
 /** Which reference systems have the coordinates that GeoJSON needs. */
-import { parseSrsName } from "@gml-ts/parser";
+import { parseSrsName, type SrsName } from "@gml-ts/parser";
 
 /** Geographic systems that are WGS 84, or within about two metres of it. */
 const LIKE_WGS84 = new Set([
@@ -36,29 +36,58 @@ const WITH_HEIGHT: readonly (readonly [number, number])[] = [
   [9989, 9989], // ITRF2020
 ];
 
-/** Whether the coordinates of `srsName` are longitudes and latitudes that can stay as they are. */
-export function isLikeWgs84(srsName: string): boolean {
-  const srs = parseSrsName(srsName);
+/** What the name of a reference system tells about the positions in it. */
+export interface ReferenceSystem {
+  /** The order of the axes, or `undefined` when it is not known. */
+  readonly axisOrder: SrsName["axisOrder"];
+  /** Whether its coordinates are longitudes and latitudes that can stay as they are. */
+  readonly isLikeWgs84: boolean;
+  /** How many numbers a position has, where the name tells. */
+  readonly dimension: number | undefined;
+}
+
+function likeWgs84({ authority, code }: SrsName): boolean {
+  return authority === "EPSG"
+    ? LIKE_WGS84.has(code)
+    : authority === "OGC" && /^CRS(?:83|84h?)$/i.test(code);
+}
+
+function hasHeight({ authority, code, vertical }: SrsName): boolean {
+  const number = Number(code);
   return (
-    srs !== undefined &&
-    (srs.authority === "EPSG"
-      ? LIKE_WGS84.has(srs.code)
-      : srs.authority === "OGC" && /^CRS(?:83|84h?)$/i.test(srs.code))
+    vertical !== undefined ||
+    (authority === "EPSG" && WITH_HEIGHT.some(([first, last]) => number >= first && number <= last))
   );
 }
 
-/** How many numbers a position of `srsName` has, where its name tells. */
-export function dimensionOf(srsName: string | undefined): number | undefined {
-  const srs = srsName === undefined ? undefined : parseSrsName(srsName);
-  if (srs === undefined) {
-    return undefined;
-  }
-  const code = Number(srs.code);
-  const hasHeight =
-    srs.vertical !== undefined ||
-    (srs.authority === "EPSG" &&
-      WITH_HEIGHT.some(([first, last]) => code >= first && code <= last));
-  return hasHeight ? 3 : undefined;
+/** Reads the name of a reference system. */
+export function referenceSystemOf(srsName: string): ReferenceSystem {
+  const srs = parseSrsName(srsName);
+  return {
+    axisOrder: srs?.axisOrder,
+    isLikeWgs84: srs !== undefined && likeWgs84(srs),
+    dimension: srs !== undefined && hasHeight(srs) ? 3 : undefined,
+  };
+}
+
+/** Gives the reference system with a name. */
+export type SystemOf = (srsName: string) => ReferenceSystem;
+
+/**
+ * Reads each name once. The same few come with every position of a document. Make
+ * one for each document, since the names are from there and are all kept.
+ */
+export function referenceSystems(): SystemOf {
+  const systems = new Map<string, ReferenceSystem>();
+  return (srsName) => {
+    const known = systems.get(srsName);
+    if (known !== undefined) {
+      return known;
+    }
+    const system = referenceSystemOf(srsName);
+    systems.set(srsName, system);
+    return system;
+  };
 }
 
 /** What is wrong when the order of the axes of `srsName` is not known. */

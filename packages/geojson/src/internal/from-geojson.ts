@@ -21,7 +21,7 @@ import {
 } from "./from/geometry.js";
 import { idGiver, xmlName } from "./from/names.js";
 import { type PropertyContext, writeProperty } from "./from/properties.js";
-import { isLikeWgs84, unknownOrder } from "./reference-systems.js";
+import { referenceSystemOf, unknownOrder } from "./reference-systems.js";
 
 const GML = "http://www.opengis.net/gml";
 
@@ -69,7 +69,11 @@ function convert<V extends GmlVersion>(
 ): GmlDocumentContent<V> {
   const { version, gml, write } = target;
   const { namespace = "", prefix, typeName = "@type", reproject, axisOrder = "auto" } = options;
-  if (options.srsName !== undefined && !isLikeWgs84(options.srsName) && reproject === undefined) {
+  if (
+    options.srsName !== undefined &&
+    reproject === undefined &&
+    !referenceSystemOf(options.srsName).isLikeWgs84
+  ) {
     throw new TypeError(
       `"${options.srsName}" does not have the coordinates of GeoJSON: give the option reproject`,
     );

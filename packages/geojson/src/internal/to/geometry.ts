@@ -2,9 +2,17 @@
 import { CoordinatesError, type GmlGeometry, type Position } from "@gml-ts/parser";
 import type { Position as GeoJsonPosition, Geometry } from "geojson";
 
+import type { SystemOf } from "../reference-systems.js";
 import { closed, counterclockwise, MIN_RING } from "../ring.js";
 import { arcLine } from "./arcs.js";
-import { type Bounds, inherit, type Inherited, positionsOf, type Project } from "./positions.js";
+import {
+  type Bounds,
+  inherit,
+  type Inherited,
+  type PositionReader,
+  positionsOf,
+  type Project,
+} from "./positions.js";
 import { heldBy, listOf, type Shape } from "./shape.js";
 
 type Ring = GeoJsonPosition[];
@@ -16,6 +24,7 @@ export type FindGeometry = (id: string) => Shape | undefined;
 export interface GeometryOptions {
   readonly find: FindGeometry;
   readonly project: Project;
+  readonly systemOf: SystemOf;
   /** How many lines a circle is made of. */
   readonly arcSegments: number;
 }
@@ -66,6 +75,7 @@ function within(shape: Shape, state: State): State {
 export function geometryConverter({
   find,
   project,
+  systemOf,
   arcSegments,
 }: GeometryOptions): ConvertGeometry {
   /** The geometries in a property: those written there, or the one that it links to. */
@@ -81,12 +91,13 @@ export function geometryConverter({
     }
     return [target];
   }
+  const reader: PositionReader = { follow, systemOf };
 
   const all = (...holders: readonly (Shape | readonly Shape[] | undefined)[]): Shape[] =>
     holders.flatMap(listOf).flatMap(follow);
 
   function segmentLine(segment: Shape, state: State): Position[] {
-    const positions = positionsOf(segment, state, follow);
+    const positions = positionsOf(segment, state, reader);
     switch (segment.kind) {
       case "LineStringSegment":
       case "Geodesic":
@@ -124,7 +135,7 @@ export function geometryConverter({
       case "LinearRing": {
         // The reference system can also be on the positions themselves.
         const srsName = shape.posList?.srsName ?? listOf(shape.pos)[0]?.srsName ?? state.srsName;
-        return { positions: positionsOf(shape, state, follow), srsName };
+        return { positions: positionsOf(shape, state, reader), srsName };
       }
       case "Curve": {
         const segments = all(shape.segments);
@@ -206,7 +217,7 @@ export function geometryConverter({
 
   function pointOf(shape: Shape, outer: State): GeoJsonPosition {
     const state = within(shape, outer);
-    const [position, ...more] = positionsOf(shape, state, follow);
+    const [position, ...more] = positionsOf(shape, state, reader);
     if (position === undefined || more.length > 0) {
       throw new CoordinatesError("a point needs one position");
     }
