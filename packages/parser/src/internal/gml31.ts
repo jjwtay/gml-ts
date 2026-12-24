@@ -14,7 +14,8 @@ import { writeXml } from "./write/document.js";
  * @param options - How a document that is not valid GML is read.
  * @returns The document; its geometries are typed by `@gml-ts/gml31`.
  * @throws `XmlDataError` from `@xmlez/adapter` when a geometry does not fit
- * the types, a `TypeError` when the options make no sense, and what the adapter
+ * the types, a {@link ServiceExceptionError} for the error report of a service, a
+ * `TypeError` when the options make no sense, and what the adapter
  * throws when `xml` is not well-formed.
  */
 export function parseGml(

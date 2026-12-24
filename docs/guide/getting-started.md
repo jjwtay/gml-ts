@@ -24,3 +24,5 @@ const again = buildGml(document, fastXmlParserAdapter);
   see [coordinates](/packages/geojson#coordinates).
 - For a file that does not parse see
   [files that are not valid GML](/packages/parser#files-that-are-not-valid-gml).
+- When a Web Feature Service answers with an error, `parseGml` throws it; see
+  [errors of a service](/packages/parser#errors-of-a-service).
