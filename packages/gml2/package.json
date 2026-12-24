@@ -1,6 +1,6 @@
 {
   "name": "@gml-ts/gml2",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "TypeScript types for OGC GML 2.1.2, generated from the schema.",
   "keywords": [
     "gml",

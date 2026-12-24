@@ -1,5 +1,19 @@
 # @gml-ts/parser
 
+## 0.5.0
+
+### Minor Changes
+
+- 271ad9c: The parsers are faster and smaller. What they read and write, their errors, their reports and the types stay the same.
+
+  All packages use `@xmlez/adapter` 0.15, so use the adapters of `@xmlez` in version 0.15 too.
+
+### Patch Changes
+
+- @gml-ts/gml2@0.5.0
+  - @gml-ts/gml31@0.5.0
+  - @gml-ts/gml32@0.5.0
+
 ## 0.4.0
 
 ### Minor Changes
