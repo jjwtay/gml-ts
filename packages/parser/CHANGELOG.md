@@ -1,5 +1,17 @@
 # @gml-ts/parser
 
+## 0.3.0
+
+### Minor Changes
+
+- 3627b6a: `parseGml` throws a `ServiceExceptionError` for the error report of a service, such as an `<ows:ExceptionReport>`, with the code, locator and texts of each exception. Before, it read the report as a feature. The option `serviceExceptions: "feature"` still does.
+
+### Patch Changes
+
+- @gml-ts/gml2@0.3.0
+  - @gml-ts/gml31@0.3.0
+  - @gml-ts/gml32@0.3.0
+
 ## 0.2.0
 
 ### Minor Changes

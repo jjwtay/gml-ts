@@ -1,5 +1,17 @@
 # @gml-ts/geojson
 
+## 0.3.0
+
+### Minor Changes
+
+- 7497d21: `toGeoJson` converts arcs and circles given by their center and a radius, `ArcByCenterPoint` and `CircleByCenterPoint`, in WGS 84 and the systems close to it. The points are at the radius on the ground. In other reference systems they are still an error.
+
+### Patch Changes
+
+- 6abf960: `toGeoJson` is faster: it reads the name of each reference system once for a document, and not for every position.
+- Updated dependencies [3627b6a]
+  - @gml-ts/parser@0.3.0
+
 ## 0.2.0
 
 ### Minor Changes
