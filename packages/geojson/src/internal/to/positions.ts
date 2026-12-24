@@ -111,6 +111,26 @@ export function positionsOf(
 /** The largest latitude. Programs round one at the pole to a little more. */
 const MAX_LATITUDE = 90.01;
 
+/**
+ * The order of the axes of a reference system whose coordinates are longitudes and
+ * latitudes in WGS 84 or close to it, and `undefined` for any other.
+ */
+export type GeographicOrder = (srsName: string | undefined) => "xy" | "yx" | undefined;
+
+/** Tells the {@link GeographicOrder} that the options ask for. */
+export function geographicOrder(
+  { axisOrder = "auto", reproject }: ToGeoJsonOptions,
+  systemOf: SystemOf,
+): GeographicOrder {
+  return (srsName) => {
+    // Without a reference system the coordinates are those of GeoJSON, unless they are converted.
+    const system = srsName === undefined ? undefined : systemOf(srsName);
+    const isGeographic = system === undefined ? reproject === undefined : system.isLikeWgs84;
+    const known = system === undefined ? "xy" : system.axisOrder;
+    return isGeographic ? (axisOrder === "auto" ? known : axisOrder) : undefined;
+  };
+}
+
 /** The conversion of positions that the options ask for. */
 export function projection(
   { axisOrder = "auto", reproject }: ToGeoJsonOptions,

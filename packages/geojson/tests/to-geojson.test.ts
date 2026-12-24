@@ -516,9 +516,9 @@ describe("the geometries of toGeoJson", () => {
   it("throw for what GeoJSON has nothing for", () => {
     expect(() =>
       geometry(
-        '<gml:Curve><gml:segments><gml:CircleByCenterPoint numArc="1"><gml:pos>0 0</gml:pos><gml:radius uom="m">1</gml:radius></gml:CircleByCenterPoint></gml:segments></gml:Curve>',
+        "<gml:Curve><gml:segments><gml:ArcByBulge><gml:posList>0 0 1 1</gml:posList><gml:bulge>1</gml:bulge><gml:normal>1</gml:normal></gml:ArcByBulge></gml:segments></gml:Curve>",
       ),
-    ).toThrow(/CircleByCenterPoint/);
+    ).toThrow(/ArcByBulge/);
     expect(() => geometry(polygon("0 0 1 1"))).toThrow(CoordinatesError);
   });
 });

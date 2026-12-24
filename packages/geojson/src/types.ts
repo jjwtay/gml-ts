@@ -94,7 +94,8 @@ export interface ToGeoJsonOptions {
    */
   readonly reproject?: ((position: Position, srsName: string | undefined) => Position) | false;
   /**
-   * How many lines a whole circle is made of. GeoJSON has no arcs.
+   * How many lines a whole circle is made of. GeoJSON has no arcs. A circle in
+   * lines is a little smaller: with 64 by 0.12% of its radius in their middle.
    *
    * @defaultValue `64`
    */

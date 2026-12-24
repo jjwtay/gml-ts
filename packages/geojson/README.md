@@ -80,10 +80,24 @@ toGeoJson(document).features[0].properties;
 | `MultiSurface`, `CompositeSurface`, `Solid`, `Shell` | `MultiPolygon`              |
 | `MultiGeometry`                                      | `GeometryCollection`        |
 
-Arcs and circles through three points become lines, `arcSegments` for a whole
-circle. Links to other geometries of the document, such as
-`xlink:href="#surface1"`, are followed. Splines, arcs given by their centre,
-grids and topology have nothing in GeoJSON and are an error.
+Arcs and circles become lines, `arcSegments` for a whole circle. Links to other
+geometries of the document, such as `xlink:href="#surface1"`, are followed.
+Splines, arcs given by a bulge, grids and topology have nothing in GeoJSON and are
+an error.
+
+An arc or circle given by its center and a radius, as in airspaces, has its points
+at that distance on the ground, on the ellipsoid of WGS 84:
+
+- **The reference system** has to be WGS 84 or one close to it. In any other, such as
+  a projected one, these arcs are an error, also with `reproject`.
+- **The angles** begin at the first axis and grow towards the second: clockwise from
+  the north with the latitude first, and counterclockwise from the east with the
+  longitude first. With a start angle larger than the end angle the arc goes the
+  other way.
+- **The units** can be `m`, `km`, `ft`, `mi` and `nm`, `[ft_i]`, `[mi_i]` and `[nmi_i]`,
+  and `deg` and `rad` for the angles. `nm` is the nautical mile.
+- **Published arcs** often do not end exactly where the next line begins. Both
+  positions are kept, with a short line between them.
 
 ### Geometries of other schemas
 
