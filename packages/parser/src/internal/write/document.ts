@@ -22,11 +22,11 @@ import type {
 import { WFS20_NAMESPACE, XLINK_NAMESPACE } from "../namespaces.js";
 import { withoutDeclarations } from "../read/raw.js";
 import { usedPrefixes } from "../read/scope.js";
-import { type Codec, geometryCodec, type VersionSupport } from "../support.js";
+import { forGeometry, type VersionWriters, type Writer } from "../support.js";
 import { createNamer, type Namer } from "./namer.js";
 
 interface Context<V extends GmlVersion> {
-  readonly support: VersionSupport<V>;
+  readonly support: VersionWriters<V>;
   readonly namer: Namer;
   readonly prefix: string;
 }
@@ -53,7 +53,7 @@ function hoisted(element: XmlElement, namer: Namer): XmlElement {
 
 /** Has a generated builder write `value`, as an element and not as text. */
 function writeWith<T, V extends GmlVersion>(
-  codec: Codec<T>,
+  writer: Writer<T>,
   value: T,
   { support, namer, prefix }: Context<V>,
 ): XmlElement {
@@ -67,7 +67,7 @@ function writeWith<T, V extends GmlVersion>(
       return "";
     },
   };
-  codec.build(value, capture, { prefixes: { [support.namespace]: prefix } });
+  writer.build(value, capture, { prefixes: { [support.namespace]: prefix } });
   if (written === undefined) {
     throw new Error("the builder wrote nothing");
   }
@@ -78,11 +78,11 @@ function writeGeometry<V extends GmlVersion>(
   { geometry, element }: Omit<GmlGeometryContent<V>, "kind">,
   context: Context<V>,
 ): XmlElement {
-  const codec = geometryCodec(context.support, geometry.kind);
-  if (codec === undefined) {
+  const writer = forGeometry(context.support, geometry.kind);
+  if (writer === undefined) {
     throw new TypeError(`GML ${context.support.version} has no geometry "${geometry.kind}"`);
   }
-  const written = writeWith(codec, geometry, context);
+  const written = writeWith(writer, geometry, context);
   if (element === undefined) {
     return written;
   }
@@ -239,7 +239,7 @@ function writeContent<V extends GmlVersion>(
 /** Writes a document of the version of `support` as XML. */
 export function writeXml<V extends GmlVersion>(
   { content, namespaces }: GmlDocumentContent<V>,
-  support: VersionSupport<V>,
+  support: VersionWriters<V>,
   adapter: XmlAdapter,
   { prefix = "gml" }: BuildGmlOptions = {},
 ): string {

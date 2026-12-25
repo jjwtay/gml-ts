@@ -7,9 +7,10 @@ import type {
   ParseGmlVersionStreamOptions,
 } from "../types.js";
 import { readXml } from "./read/document.js";
+import { gml2Readers } from "./read/geometries-gml2.js";
 import { readParts } from "./read/split.js";
-import { gml2Support } from "./support-gml2.js";
 import { writeXml } from "./write/document.js";
+import { gml2Writers } from "./write/geometries-gml2.js";
 
 /**
  * Parses a document as GML 2.1.2, whatever version it is, and without the
@@ -29,7 +30,7 @@ export function parseGml(
   adapter: XmlAdapter,
   options?: ParseGmlVersionOptions,
 ): Gml2Document {
-  return { version: "2", ...readXml(adapter.parse(xml), gml2Support, options, true) };
+  return { version: "2", ...readXml(adapter.parse(xml), gml2Readers, options, true) };
 }
 
 /**
@@ -50,7 +51,7 @@ export function parseGmlStream(
 ): AsyncGenerator<Gml2Document, void, undefined> {
   return readParts(input, adapter, options, (document, part) => ({
     version: "2",
-    ...readXml(document, gml2Support, options, true, part),
+    ...readXml(document, gml2Readers, options, true, part),
   }));
 }
 
@@ -68,5 +69,5 @@ export function buildGml(
   adapter: XmlAdapter,
   options?: BuildGmlOptions,
 ): string {
-  return writeXml(document, gml2Support, adapter, options);
+  return writeXml(document, gml2Writers, adapter, options);
 }

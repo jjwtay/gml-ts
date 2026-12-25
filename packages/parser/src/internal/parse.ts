@@ -6,9 +6,9 @@ import { defaultReadOptions } from "./read-options.js";
 import { baseScope, readXml } from "./read/document.js";
 import type { Part } from "./read/part.js";
 import { findVersion, type VersionFound } from "./read/version.js";
-import { gml2Support } from "./support-gml2.js";
-import { gml31Support } from "./support-gml31.js";
-import { gml32Support } from "./support-gml32.js";
+import { gml2Readers } from "./read/geometries-gml2.js";
+import { gml31Readers } from "./read/geometries-gml31.js";
+import { gml32Readers } from "./read/geometries-gml32.js";
 
 /** The version of a document as {@link parseGml} reads it with `options`, and what told it. */
 export function detected(document: XmlDocument, options: ParseGmlOptions): VersionFound {
@@ -84,10 +84,10 @@ export function readAs(
   const force = options.version !== undefined;
   switch (version) {
     case "2":
-      return { version: "2", ...readXml(document, gml2Support, options, force, part) };
+      return { version: "2", ...readXml(document, gml2Readers, options, force, part) };
     case "3.1":
-      return { version: "3.1", ...readXml(document, gml31Support, options, force, part) };
+      return { version: "3.1", ...readXml(document, gml31Readers, options, force, part) };
     case "3.2":
-      return { version: "3.2", ...readXml(document, gml32Support, options, force, part) };
+      return { version: "3.2", ...readXml(document, gml32Readers, options, force, part) };
   }
 }
