@@ -25,8 +25,27 @@ const again = buildGml(document, fastXmlParserAdapter);
 
 To get GeoJSON, give the document to [`@gml-ts/geojson`](../geojson).
 
+### In browsers
+
 In a web page use `domParserAdapter` of `@xmlez/adapter-domparser`, which uses
 the XML parser of the browser.
+
+`@xmlez/adapter-fast-xml-parser` can fail to load in a browser for now, with
+`Buffer is not defined`. The cause is one of its dependencies,
+`detailed-xml-validator` 2.2.0, and whether it fails depends on the bundler. Web
+workers have no `DOMParser`, so they need this adapter. To use it there, or in a
+web page, add an override to the `package.json` of your app, and install again:
+
+```json
+{
+  "overrides": { "detailed-xml-validator": "2.1.0" }
+}
+```
+
+This is for npm. For pnpm and Yarn see
+[the README of the adapter](https://www.npmjs.com/package/@xmlez/adapter-fast-xml-parser).
+Remove the override once
+[the crash is fixed](https://github.com/jjwtay/xmlez/issues/29).
 
 ## The document
 
