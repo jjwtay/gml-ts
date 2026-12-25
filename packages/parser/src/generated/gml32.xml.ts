@@ -2,7 +2,42 @@
 import { XmlDataError, createElement, createText, getAttributes, getChildren, getTagName, isXmlText, type XmlAdapter, type XmlElement, type XmlNode, type XmlReadOptions, type XmlReadReport, type XmlReadReportReason, type XmlWriteOptions } from "@xmlez/adapter";
 import type * as $gml32 from "@gml-ts/gml32";
 
-type Scalar<T> = (text: string, path: string, options: XmlReadOptions) => T;
+type Scalar<T> = (text: string, path: string, options: Reading) => T;
+
+interface Reading {
+  readonly given: XmlReadOptions;
+  readonly recovers: boolean;
+  readonly onReport: ((report: XmlReadReport) => void) | undefined;
+  readonly reports: XmlReadReport[];
+  depth: number;
+  readonly names: Map<string, Map<string, string>>;
+  readonly root: Scope;
+  readonly rootNames: Map<string, string>;
+}
+
+function readingOf(given: XmlReadOptions, root: Scope): Reading {
+  const reports: XmlReadReport[] = [];
+  const reading: Reading = {
+    given,
+    recovers: given.errors === "report" || given.errors === "ignore",
+    onReport:
+      given.onReport === undefined || given.errors === "ignore"
+        ? undefined
+        : (report) => {
+            if (reading.depth === 0) {
+              given.onReport?.(report);
+            } else {
+              reports.push(report);
+            }
+          },
+    reports,
+    depth: 0,
+    names: new Map(),
+    root,
+    rootNames: new Map(),
+  };
+  return reading;
+}
 
 type Scope = Readonly<Record<string, string>>;
 
@@ -10,7 +45,7 @@ type Read<T> = (
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ) => T;
 
 interface Child {
@@ -80,7 +115,7 @@ function exactly<T>(read: Scalar<T>): Scalar<T> {
       return fail(path, 'expected a finite number, got "' + text + '"');
     }
     return !Number.isFinite(value) ||
-      (options.inexactIntegers !== "round" &&
+      (options.given.inexactIntegers !== "round" &&
         /^[+-]?[0-9]+$/.test(text.trim()) &&
         BigInt(text) !== BigInt(value))
       ? fail(path, text.trim() + " cannot be read exactly as a number")
@@ -95,7 +130,7 @@ const integerText = (value: number | string): string =>
 
 const scalarBoolean: Scalar<boolean> = (text, path, options) => {
   const trimmed = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
-  const value = options.booleans === "ignoreCase" ? trimmed.toLowerCase() : trimmed;
+  const value = options.given.booleans === "ignoreCase" ? trimmed.toLowerCase() : trimmed;
   if (value === "true" || value === "1") {
     return true;
   }
@@ -117,7 +152,7 @@ function scalarEnum<const T extends string>(values: readonly T[]): Scalar<T> {
 
 function orAbsent<T>(read: Scalar<T>): Scalar<T | undefined> {
   return (text, path, options) =>
-    options.emptyScalars === "absent" && /^[ \t\r\n]*$/.test(text)
+    options.given.emptyScalars === "absent" && /^[ \t\r\n]*$/.test(text)
       ? undefined
       : read(text, path, options);
 }
@@ -147,24 +182,28 @@ function present<T>(values: readonly (T | undefined)[]): T[] {
 }
 
 function scopeOf(element: XmlElement, parent: Scope): Scope {
+  const attributes = element[":@"];
+  if (attributes === undefined) {
+    return parent;
+  }
   let scope = parent;
-  for (const [name, value] of Object.entries(getAttributes(element))) {
-    if (name === "xmlns") {
+  for (const [key, value] of Object.entries(attributes)) {
+    if (key === "@_xmlns") {
       scope = { ...scope, "": value };
-    } else if (name.startsWith("xmlns:")) {
-      scope = { ...scope, [name.slice(6)]: value };
+    } else if (key.startsWith("@_xmlns:")) {
+      scope = { ...scope, [key.slice(8)]: value };
     }
   }
   return scope;
 }
 
-function namespaceOf(scope: Scope, prefix: string, options: XmlReadOptions): string {
+function namespaceOf(scope: Scope, prefix: string, options: Reading): string {
   const uri = ownValue(scope, prefix) ?? "";
-  const alias = uri === "" && prefix !== "" ? undefined : options.namespaceAliases?.[uri];
+  const alias = uri === "" && prefix !== "" ? undefined : options.given.namespaceAliases?.[uri];
   return typeof alias === "string" ? alias : uri;
 }
 
-function clarkName(tag: string, scope: Scope, options: XmlReadOptions): string {
+function clarkName(tag: string, scope: Scope, options: Reading): string {
   const colon = tag.indexOf(":");
   const prefix = colon === -1 ? "" : tag.slice(0, colon);
   return "{" + namespaceOf(scope, prefix, options) + "}" + tag.slice(colon + 1);
@@ -186,17 +225,21 @@ function named(
   children: readonly Child[],
   readers: Readonly<Record<string, unknown>>,
 ): Child[] {
-  return children.flatMap((child) => {
+  const found: Child[] = [];
+  for (const child of children) {
     const name = nameIn(child, readers);
-    return name === undefined ? [] : [name === child.name ? child : { ...child, name }];
-  });
+    if (name !== undefined) {
+      found.push(name === child.name ? child : { ...child, name });
+    }
+  }
+  return found;
 }
 
 function matches(
   element: XmlElement,
   scope: Scope,
   name: string,
-  options: XmlReadOptions,
+  options: Reading,
 ): boolean {
   const tag = getTagName(element);
   return tag === name || clarkName(tag, scope, options) === name;
@@ -207,12 +250,34 @@ function localName(name: string): string {
 }
 
 function textOf(element: XmlElement): string {
-  return getChildren(element)
-    .map((node) => (isXmlText(node) ? node["#text"] : ""))
-    .join("");
+  let text = "";
+  for (const node of getChildren(element)) {
+    if (isXmlText(node)) {
+      text += node["#text"];
+    }
+  }
+  return text;
 }
 
-function childElements(element: XmlElement, scope: Scope, options: XmlReadOptions): Child[] {
+function fullName(key: string, scope: Scope, options: Reading): string {
+  const inRoot = scope === options.root ? options.rootNames.get(key) : undefined;
+  if (inRoot !== undefined) {
+    return inRoot;
+  }
+  const start = key.startsWith("@_") ? 2 : 0;
+  const colon = key.indexOf(":");
+  const uri = namespaceOf(scope, colon === -1 ? "" : key.slice(start, colon), options);
+  const names = options.names.get(uri) ?? new Map<string, string>();
+  options.names.set(uri, names);
+  const name = names.get(key) ?? "{" + uri + "}" + key.slice(colon === -1 ? start : colon + 1);
+  names.set(key, name);
+  if (scope === options.root) {
+    options.rootNames.set(key, name);
+  }
+  return name;
+}
+
+function childElements(element: XmlElement, scope: Scope, options: Reading): Child[] {
   const children: Child[] = [];
   for (const node of getChildren(element)) {
     if (!isXmlText(node)) {
@@ -222,7 +287,7 @@ function childElements(element: XmlElement, scope: Scope, options: XmlReadOption
         element: node,
         scope: childScope,
         tag,
-        name: clarkName(tag, childScope, options),
+        name: fullName(tag, childScope, options),
       });
     }
   }
@@ -242,10 +307,10 @@ function attributeValue<T>(
   path: string,
   name: string,
   read: Scalar<T>,
-  options: XmlReadOptions,
+  options: Reading,
   needed: boolean,
 ): T | undefined {
-  const readRaw = (inner: XmlReadOptions): T => {
+  const readRaw = (inner: Reading): T => {
     const value = read(raw, path, inner);
     if (value === undefined) {
       reportEmpty(path, name, inner);
@@ -260,10 +325,11 @@ function attribute<T>(
   name: string,
   path: string,
   read: Scalar<T>,
-  options: XmlReadOptions,
+  options: Reading,
   needed = false,
 ): T | undefined {
-  const raw = ownValue(getAttributes(element), name);
+  const attributes = element[":@"];
+  const raw = attributes === undefined ? undefined : ownValue(attributes, "@_" + name);
   return raw === undefined
     ? undefined
     : attributeValue(raw, path + "/@" + name, name, read, options, needed);
@@ -282,11 +348,33 @@ function otherAttributes(
   );
 }
 
-function attributeName(name: string, scope: Scope, options: XmlReadOptions): string {
+function attributeName(name: string, scope: Scope, options: Reading): string {
   const colon = name.indexOf(":");
   return colon === -1
     ? name
     : "{" + namespaceOf(scope, name.slice(0, colon), options) + "}" + name.slice(colon + 1);
+}
+
+function prefixedAttribute(
+  element: XmlElement,
+  scope: Scope,
+  name: string,
+  options: Reading,
+): string | undefined {
+  const attributes = element[":@"];
+  if (attributes === undefined) {
+    return undefined;
+  }
+  for (const [key, value] of Object.entries(attributes)) {
+    if (
+      key.startsWith("@_") &&
+      key.includes(":") &&
+      fullName(key, scope, options) === name
+    ) {
+      return value;
+    }
+  }
+  return undefined;
 }
 
 function qualifiedAttribute<T>(
@@ -295,30 +383,30 @@ function qualifiedAttribute<T>(
   name: string,
   path: string,
   read: Scalar<T>,
-  options: XmlReadOptions,
+  options: Reading,
   needed = false,
 ): T | undefined {
-  const found = Object.entries(getAttributes(element)).find(
-    ([raw]) => raw.includes(":") && attributeName(raw, scope, options) === name,
-  );
-  return found === undefined
+  const raw = prefixedAttribute(element, scope, name, options);
+  return raw === undefined
     ? undefined
-    : attributeValue(found[1], path, name, read, options, needed);
+    : attributeValue(raw, path, name, read, options, needed);
 }
 
 function xsiTypeOf(
   element: XmlElement,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): string | undefined {
-  const found = Object.entries(getAttributes(element)).find(
-    ([raw]) =>
-      attributeName(raw, scope, options) === "{http://www.w3.org/2001/XMLSchema-instance}type",
+  const raw = prefixedAttribute(
+    element,
+    scope,
+    "{http://www.w3.org/2001/XMLSchema-instance}type",
+    options,
   );
-  if (found === undefined) {
+  if (raw === undefined) {
     return undefined;
   }
-  const value = found[1].trim();
+  const value = raw.trim();
   const colon = value.indexOf(":");
   const uri = namespaceOf(scope, colon === -1 ? "" : value.slice(0, colon), options);
   return uri === "" ? value.slice(colon + 1) : "{" + uri + "}" + value.slice(colon + 1);
@@ -351,12 +439,13 @@ function nillable<T>(read: Read<T>): Read<T | null> {
   };
 }
 
-function isNil(element: XmlElement, scope: Scope, options: XmlReadOptions): boolean {
-  const found = Object.entries(getAttributes(element)).find(
-    ([raw]) =>
-      attributeName(raw, scope, options) === "{http://www.w3.org/2001/XMLSchema-instance}nil",
-  );
-  const nil = found?.[1].trim();
+function isNil(element: XmlElement, scope: Scope, options: Reading): boolean {
+  const nil = prefixedAttribute(
+    element,
+    scope,
+    "{http://www.w3.org/2001/XMLSchema-instance}nil",
+    options,
+  )?.trim();
   return nil === "true" || nil === "1";
 }
 
@@ -371,7 +460,7 @@ function unlessEmpty<T>(
 ): Read<T | undefined> {
   return (element, path, scope, options) => {
     const empty =
-      options.emptyScalars === "absent" &&
+      options.given.emptyScalars === "absent" &&
       getChildren(element).every(isXmlText) &&
       /^[ \t\r\n]*$/.test(textOf(element)) &&
       !Object.keys(getAttributes(element)).some((raw) => {
@@ -412,7 +501,7 @@ function one<T>(
   path: string,
   name: string,
   read: Read<T>,
-  options: XmlReadOptions,
+  options: Reading,
   needed = false,
 ): T | undefined {
   let first: Child | undefined;
@@ -428,7 +517,7 @@ function one<T>(
   }
   const tooMany = (): XmlDataError =>
     new XmlDataError(path, "expected at most one <" + localName(name) + ">, found " + count);
-  if (options.errors === "report") {
+  if (options.recovers && count > 1) {
     return firstReadable(
       children.filter((child) => is(child, name)).map((child) => ({ ...child, name })),
       path,
@@ -441,7 +530,14 @@ function one<T>(
   if (count > 1) {
     throw tooMany();
   }
-  return read(first.element, path + "/" + localName(name), first.scope, options);
+  const { element, scope } = first;
+  const at = path + "/" + localName(name);
+  if (needed) {
+    return neededOne((inner) => read(element, at, scope, inner), at, name, options);
+  }
+  return options.recovers
+    ? kept((inner) => read(element, at, scope, inner), at, name, options)[0]
+    : read(element, at, scope, options);
 }
 
 function many<T>(
@@ -449,16 +545,20 @@ function many<T>(
   path: string,
   name: string,
   read: Read<T>,
-  options: XmlReadOptions,
+  options: Reading,
 ): T[] {
   const values: T[] = [];
   let index = 0;
   for (const child of children) {
     if (is(child, name)) {
       const at = path + "/" + localName(name) + "[" + index++ + "]";
-      values.push(
-        ...kept((inner) => read(child.element, at, child.scope, inner), at, name, options),
-      );
+      if (options.recovers) {
+        values.push(
+          ...kept((inner) => read(child.element, at, child.scope, inner), at, name, options),
+        );
+      } else {
+        values.push(read(child.element, at, child.scope, options));
+      }
     }
   }
   return values;
@@ -468,13 +568,22 @@ function choice<T>(
   children: readonly Child[],
   path: string,
   readers: Readonly<Record<string, Read<T>>>,
-  options: XmlReadOptions,
+  options: Reading,
 ): T[] {
-  return named(children, readers).flatMap((child, index) => {
+  const values: T[] = [];
+  let index = 0;
+  for (const child of named(children, readers)) {
     const read = readers[child.name] ?? fail(path, "no reader for " + child.name);
-    const at = path + "/" + localName(child.name) + "[" + index + "]";
-    return kept((inner) => read(child.element, at, child.scope, inner), at, child.name, options);
-  });
+    const at = path + "/" + localName(child.name) + "[" + index++ + "]";
+    if (options.recovers) {
+      values.push(
+        ...kept((inner) => read(child.element, at, child.scope, inner), at, child.name, options),
+      );
+    } else {
+      values.push(read(child.element, at, child.scope, options));
+    }
+  }
+  return values;
 }
 
 function distinctName(name: string, names: readonly string[]): string {
@@ -486,14 +595,24 @@ function oneOf<T>(
   children: readonly Child[],
   path: string,
   readers: Readonly<Record<string, Read<T>>>,
-  options: XmlReadOptions,
+  options: Reading,
   needed = false,
 ): T | undefined {
-  const names = Object.keys(readers);
   const found = named(children, readers);
+  const [only] = found;
+  if (only !== undefined && found.length === 1 && options.recovers) {
+    const { element, scope, name } = only;
+    const at = path + "/" + localName(name);
+    const readOnly = (inner: Reading): T =>
+      (readers[name] ?? fail(at, "no reader for " + name))(element, at, scope, inner);
+    return needed
+      ? neededOne(readOnly, at, name, options)
+      : kept(readOnly, at, name, options)[0];
+  }
+  const names = Object.keys(readers);
   const preferred =
     found.length > 1
-      ? found.filter((child) => options.preferElements?.includes(child.name) === true)
+      ? found.filter((child) => options.given.preferElements?.includes(child.name) === true)
       : found;
   const tooMany = (): XmlDataError =>
     new XmlDataError(
@@ -503,7 +622,7 @@ function oneOf<T>(
         ", found " +
         found.length,
     );
-  if (options.errors === "report") {
+  if (options.recovers) {
     return firstReadable(
       [...preferred, ...found.filter((child) => !preferred.includes(child))],
       path,
@@ -621,8 +740,9 @@ function rootOf<T>(
   checkOptions(options);
   const [root] = adapter.parse(xml);
   const scope = scopeOf(root, XML_SCOPE);
-  return matches(root, scope, name, options)
-    ? read(root, "/" + localName(name), scope, options)
+  const reading = readingOf(options, scope);
+  return matches(root, scope, name, reading)
+    ? read(root, "/" + localName(name), scope, reading)
     : fail("/", "expected root <" + name + ">, got <" + getTagName(root) + ">");
 }
 
@@ -640,14 +760,14 @@ function undeclaredPrefix(name: string, scope: Scope): string | undefined {
   return prefix === "" || (ownValue(scope, prefix) ?? "") !== "" ? undefined : prefix;
 }
 
-function elementName(element: XmlElement, scope: Scope, options: XmlReadOptions): string {
+function elementName(element: XmlElement, scope: Scope, options: Reading): string {
   const tag = getTagName(element);
   const colon = tag.indexOf(":");
   const uri = namespaceOf(scope, tag.slice(0, Math.max(colon, 0)), options);
   return uri === "" ? tag : "{" + uri + "}" + tag.slice(colon + 1);
 }
 
-function reportEmpty(path: string, name: string, options: XmlReadOptions): void {
+function reportEmpty(path: string, name: string, options: Reading): void {
   options.onReport?.({ reason: "emptyValue", path, name, message: "no value" });
 }
 
@@ -656,7 +776,7 @@ function reportElements(
   found: readonly Pick<Child, "name" | "scope">[],
   path: string,
   message: string,
-  options: XmlReadOptions,
+  options: Reading,
 ): void {
   const names = found.map((child) => child.name);
   const seen = new Map<string, number>();
@@ -683,9 +803,17 @@ function reportAttributes(
   path: string,
   scope: Scope,
   declared: readonly string[],
-  options: XmlReadOptions,
+  options: Reading,
 ): void {
-  for (const raw of Object.keys(getAttributes(element))) {
+  const attributes = element[":@"];
+  if (attributes === undefined) {
+    return;
+  }
+  for (const key of Object.keys(attributes)) {
+    if (!key.startsWith("@_")) {
+      continue;
+    }
+    const raw = key.slice(2);
     const prefix = undeclaredPrefix(raw, scope);
     const name = prefix === undefined ? attributeName(raw, scope, options) : raw;
     if (
@@ -712,7 +840,7 @@ function reportXsiType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): void {
   const name = "{http://www.w3.org/2001/XMLSchema-instance}type";
   for (const raw of Object.keys(getAttributes(element))) {
@@ -735,7 +863,7 @@ function reportUnread(
   elements: readonly string[] | "any",
   attributes: readonly string[] | "any",
   text: boolean,
-  options: XmlReadOptions,
+  options: Reading,
 ): void {
   if (attributes !== "any") {
     reportAttributes(element, path, scope, attributes, options);
@@ -746,31 +874,43 @@ function reportUnread(
   if (elements === "any") {
     return;
   }
-  const unknown = children
-    .filter((child) => !elements.some((name) => is(child, name)))
-    .map((child) => ({
-      name: elementName(child.element, child.scope, options),
-      scope: child.scope,
-    }));
-  reportElements("unknownElement", unknown, path, "unknown element", options);
+  const unknown: Pick<Child, "name" | "scope">[] = [];
+  for (const child of children) {
+    if (!elements.some((name) => is(child, name))) {
+      unknown.push({
+        name: elementName(child.element, child.scope, options),
+        scope: child.scope,
+      });
+    }
+  }
+  if (unknown.length > 0) {
+    reportElements("unknownElement", unknown, path, "unknown element", options);
+  }
 }
 
 function attempt<T>(
-  read: (options: XmlReadOptions) => T,
-  options: XmlReadOptions,
+  read: (options: Reading) => T,
+  options: Reading,
 ): { readonly value: T } | { readonly error: XmlDataError } {
-  const reports: XmlReadReport[] = [];
+  const { reports } = options;
+  const start = reports.length;
   let value: T;
+  options.depth++;
   try {
-    value = read({ ...options, onReport: (report) => reports.push(report) });
+    value = read(options);
   } catch (error) {
+    reports.length = start;
     if (error instanceof XmlDataError) {
       return { error };
     }
     throw error;
+  } finally {
+    options.depth--;
   }
-  for (const report of reports) {
-    options.onReport?.(report);
+  if (options.depth === 0 && reports.length > 0) {
+    for (const report of reports.splice(0)) {
+      options.given.onReport?.(report);
+    }
   }
   return { value };
 }
@@ -780,7 +920,7 @@ function reportError(
   error: XmlDataError,
   path: string,
   name: string | undefined,
-  options: XmlReadOptions,
+  options: Reading,
 ): void {
   options.onReport?.({
     reason,
@@ -792,12 +932,12 @@ function reportError(
 }
 
 function kept<T>(
-  read: (options: XmlReadOptions) => T,
+  read: (options: Reading) => T,
   path: string,
   name: string | undefined,
-  options: XmlReadOptions,
+  options: Reading,
 ): readonly T[] {
-  if (options.errors !== "report") {
+  if (!options.recovers) {
     return [read(options)];
   }
   const result = attempt(read, options);
@@ -808,13 +948,30 @@ function kept<T>(
   return [];
 }
 
+function neededOne<T>(
+  read: (options: Reading) => T,
+  path: string,
+  name: string,
+  options: Reading,
+): T {
+  if (!options.recovers) {
+    return read(options);
+  }
+  const result = attempt(read, options);
+  if ("value" in result) {
+    return result.value;
+  }
+  reportError("invalid", result.error, path, name, options);
+  throw result.error;
+}
+
 function firstReadable<T>(
   found: readonly Child[],
   path: string,
-  read: (child: Child, path: string, options: XmlReadOptions) => T,
+  read: (child: Child, path: string, options: Reading) => T,
   tooMany: (() => XmlDataError) | undefined,
   needed: boolean,
-  options: XmlReadOptions,
+  options: Reading,
 ): T | undefined {
   const names = found.map((child) => child.name);
   const seen = new Map<string, number>();
@@ -2212,7 +2369,7 @@ function readAbstractGeneralOperationParameterRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AbstractGeneralOperationParameterRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2293,7 +2450,7 @@ function readAbstractGriddedSurfaceTypeRows(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AbstractGriddedSurfaceTypeRows {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2318,7 +2475,7 @@ function readAbstractGriddedSurfaceTypeRowsRow(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AbstractGriddedSurfaceTypeRowsRow {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2357,7 +2514,7 @@ function readAbstractRingPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AbstractRingPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2390,7 +2547,7 @@ function readAffineCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AffineCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2463,7 +2620,7 @@ function readAffineCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AffineCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2534,7 +2691,7 @@ function readAffineCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AffineCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2606,7 +2763,7 @@ function readAffinePlacement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AffinePlacement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2652,7 +2809,7 @@ function readAffinePlacementType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AffinePlacementType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2697,7 +2854,7 @@ function readAnchorDefinition(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AnchorDefinition {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -2725,7 +2882,7 @@ function readAnchorPoint(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AnchorPoint {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -2753,7 +2910,7 @@ function readAngle(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Angle {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -2779,7 +2936,7 @@ function readAngleElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AngleElement {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -2805,7 +2962,7 @@ function readAngleType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AngleType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -2830,7 +2987,7 @@ function readAngleTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AngleTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -2857,7 +3014,7 @@ function readAnyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AnyType {
   const v1 = otherAttributes(element, scope, []);
   const children = childElements(element, scope, options);
@@ -2887,7 +3044,7 @@ function readArc(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Arc {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -2960,7 +3117,7 @@ function readArcByBulge(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ArcByBulge {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3039,7 +3196,7 @@ function readArcByCenterPoint(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ArcByCenterPoint {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3121,7 +3278,7 @@ function readArcString(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ArcString {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3194,7 +3351,7 @@ function readArcStringByBulge(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ArcStringByBulge {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3277,7 +3434,7 @@ function readAreaTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AreaTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -3304,7 +3461,7 @@ function readArrayAssociationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ArrayAssociationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3770,7 +3927,7 @@ function readArrayElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ArrayElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3830,7 +3987,7 @@ function readAssociationRoleType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AssociationRoleType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3905,7 +4062,7 @@ function readAxis(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Axis {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -3976,7 +4133,7 @@ function readAxisAbbrev(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AxisAbbrev {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -4004,7 +4161,7 @@ function readAxisDirection(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.AxisDirection {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -4030,7 +4187,7 @@ function readBag(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Bag {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4097,7 +4254,7 @@ function readBaseCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BaseCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4199,7 +4356,7 @@ function readBaseCurve(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BaseCurve {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4297,7 +4454,7 @@ function readBaseGeodeticCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BaseGeodeticCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4368,7 +4525,7 @@ function readBaseGeographicCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BaseGeographicCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4439,7 +4596,7 @@ function readBaseSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BaseSurface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4543,7 +4700,7 @@ function readBaseUnit(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BaseUnit {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4617,7 +4774,7 @@ function readBezier(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Bezier {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4698,7 +4855,7 @@ function readBinary(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Binary {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["src"], true, options);
@@ -4726,7 +4883,7 @@ function readBinaryPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BinaryPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4756,7 +4913,7 @@ function readBinaryType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BinaryType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["src"], true, options);
@@ -4783,7 +4940,7 @@ function readBooleanElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BooleanElement {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["nilReason"], true, options);
@@ -4811,7 +4968,7 @@ function readBooleanElementNil(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BooleanElementNil {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], false, options);
@@ -4834,7 +4991,7 @@ function readBooleanList(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BooleanList {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -4857,7 +5014,7 @@ function readBooleanPropertyTypeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BooleanPropertyTypeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4887,7 +5044,7 @@ function readBoundedBy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BoundedBy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4933,7 +5090,7 @@ function readBoundingShapeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BoundingShapeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -4978,7 +5135,7 @@ function readBSpline(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.BSpline {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5064,7 +5221,7 @@ function readCartesianCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CartesianCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5137,7 +5294,7 @@ function readCartesianCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CartesianCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5208,7 +5365,7 @@ function readCartesianCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CartesianCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5278,7 +5435,7 @@ function readCartesianCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CartesianCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5349,7 +5506,7 @@ function readCartesianCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CartesianCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5421,7 +5578,7 @@ function readCatalogSymbol(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CatalogSymbol {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -5449,7 +5606,7 @@ function readCategory(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Category {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace", "nilReason"], true, options);
@@ -5482,7 +5639,7 @@ function readCategoryExtent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CategoryExtent {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -5510,7 +5667,7 @@ function readCategoryList(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CategoryList {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -5538,7 +5695,7 @@ function readCategoryNil(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CategoryNil {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], false, options);
@@ -5561,7 +5718,7 @@ function readCenterLineOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CenterLineOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5659,7 +5816,7 @@ function readCenterOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CenterOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5735,7 +5892,7 @@ function readCharacterString(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CharacterString {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -5758,7 +5915,7 @@ function readCharacterStringPropertyTypeDefault(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CharacterStringPropertyTypeDefault {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -5893,7 +6050,7 @@ function readCIAddress(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIAddress {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6018,7 +6175,7 @@ function readCIAddressPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIAddressPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6088,7 +6245,7 @@ function readCIAddressType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIAddressType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6212,7 +6369,7 @@ function readCICitation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CICitation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6388,7 +6545,7 @@ function readCICitationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CICitationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6458,7 +6615,7 @@ function readCICitationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CICitationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6633,7 +6790,7 @@ function readCIContact(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIContact {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6711,7 +6868,7 @@ function readCIContactPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIContactPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6781,7 +6938,7 @@ function readCIContactType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIContactType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6858,7 +7015,7 @@ function readCIDate(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIDate {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6895,7 +7052,7 @@ function readCIDatePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIDatePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -6965,7 +7122,7 @@ function readCIDateType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIDateType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7001,7 +7158,7 @@ function readCIDateTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIDateTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -7035,7 +7192,7 @@ function readCIDateTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIDateTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7065,7 +7222,7 @@ function readCIOnLineFunctionCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIOnLineFunctionCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -7099,7 +7256,7 @@ function readCIOnLineFunctionCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIOnLineFunctionCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7129,7 +7286,7 @@ function readCIOnlineResource(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIOnlineResource {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7232,7 +7389,7 @@ function readCIOnlineResourcePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIOnlineResourcePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7302,7 +7459,7 @@ function readCIOnlineResourceType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIOnlineResourceType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7404,7 +7561,7 @@ function readCIPresentationFormCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIPresentationFormCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -7438,7 +7595,7 @@ function readCIPresentationFormCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIPresentationFormCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7468,7 +7625,7 @@ function readCircle(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Circle {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7541,7 +7698,7 @@ function readCircleByCenterPoint(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CircleByCenterPoint {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7613,7 +7770,7 @@ function readCIResponsibleParty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIResponsibleParty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7700,7 +7857,7 @@ function readCIResponsiblePartyPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIResponsiblePartyPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7770,7 +7927,7 @@ function readCIResponsiblePartyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIResponsiblePartyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7856,7 +8013,7 @@ function readCIRoleCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIRoleCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -7890,7 +8047,7 @@ function readCIRoleCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CIRoleCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7920,7 +8077,7 @@ function readCISeries(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CISeries {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -7999,7 +8156,7 @@ function readCISeriesPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CISeriesPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8069,7 +8226,7 @@ function readCISeriesType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CISeriesType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8147,7 +8304,7 @@ function readCITelephone(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CITelephone {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8208,7 +8365,7 @@ function readCITelephonePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CITelephonePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8278,7 +8435,7 @@ function readCITelephoneType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CITelephoneType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8338,7 +8495,7 @@ function readClothoid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Clothoid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8391,7 +8548,7 @@ function readClothoidTypeRefLocation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ClothoidTypeRefLocation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8414,7 +8571,7 @@ function readCodeListValueType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CodeListValueType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -8447,7 +8604,7 @@ function readCodeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CodeType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -8474,7 +8631,7 @@ function readCodeTypeDefault(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CodeTypeDefault {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -8506,7 +8663,7 @@ function readCodeWithAuthorityType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CodeWithAuthorityType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -8531,7 +8688,7 @@ function readCodeWithAuthorityTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CodeWithAuthorityTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -8558,7 +8715,7 @@ function readComponentReferenceSystem(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ComponentReferenceSystem {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8660,7 +8817,7 @@ function readCompositeCurve(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CompositeCurve {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8745,7 +8902,7 @@ function readCompositeSolid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CompositeSolid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8830,7 +8987,7 @@ function readCompositeSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CompositeSurface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8915,7 +9072,7 @@ function readCompositeValue(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CompositeValue {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -8987,7 +9144,7 @@ function readCompoundCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CompoundCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9072,7 +9229,7 @@ function readCompoundCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CompoundCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9143,7 +9300,7 @@ function readCompoundCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CompoundCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9227,7 +9384,7 @@ function readConcatenatedOperation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConcatenatedOperation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9335,7 +9492,7 @@ function readConcatenatedOperationRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConcatenatedOperationRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9406,7 +9563,7 @@ function readConcatenatedOperationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConcatenatedOperationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9513,7 +9670,7 @@ function readCone(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Cone {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9562,7 +9719,7 @@ function readConventionalUnit(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConventionalUnit {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9650,7 +9807,7 @@ function readConversion(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Conversion {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9753,7 +9910,7 @@ function readConversionElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConversionElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9824,7 +9981,7 @@ function readConversionRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConversionRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9895,7 +10052,7 @@ function readConversionToPreferredUnit(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConversionToPreferredUnit {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9929,7 +10086,7 @@ function readConversionToPreferredUnitType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConversionToPreferredUnitType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -9962,7 +10119,7 @@ function readConversionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ConversionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10064,7 +10221,7 @@ function readCoordinateOperationAccuracy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinateOperationAccuracy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10148,7 +10305,7 @@ function readCoordinateOperationRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinateOperationRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10235,7 +10392,7 @@ function readCoordinates(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Coordinates {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["decimal", "cs", "ts"], true, options);
@@ -10273,7 +10430,7 @@ function readCoordinatesType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinatesType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["decimal", "cs", "ts"], true, options);
@@ -10310,7 +10467,7 @@ function readCoordinateSystem(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinateSystem {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10421,7 +10578,7 @@ function readCoordinateSystemAxis(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinateSystemAxis {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10501,7 +10658,7 @@ function readCoordinateSystemAxisRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinateSystemAxisRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10572,7 +10729,7 @@ function readCoordinateSystemAxisType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinateSystemAxisType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10651,7 +10808,7 @@ function readCoordinateSystemRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordinateSystemRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10762,7 +10919,7 @@ function readCoordOperation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoordOperation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -10849,7 +11006,7 @@ function readCount(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Count {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["nilReason"], true, options);
@@ -10877,7 +11034,7 @@ function readCountExtent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CountExtent {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -10900,7 +11057,7 @@ function readCountList(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CountList {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -10923,7 +11080,7 @@ function readCountNil(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CountNil {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], false, options);
@@ -10946,7 +11103,7 @@ function readCountry(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Country {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -10980,7 +11137,7 @@ function readCountryPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CountryPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11010,7 +11167,7 @@ function readCoverageFunction(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoverageFunction {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11046,7 +11203,7 @@ function readCoverageFunctionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoverageFunctionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11081,7 +11238,7 @@ function readCoverageMappingRule(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CoverageMappingRule {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11112,7 +11269,7 @@ function readCRSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CRSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11216,7 +11373,7 @@ function readCrsRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CrsRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11321,7 +11478,7 @@ function readCubicSpline(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CubicSpline {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11400,7 +11557,7 @@ function readCurve(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Curve {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11478,7 +11635,7 @@ function readCurveArrayProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CurveArrayProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11530,7 +11687,7 @@ function readCurveArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CurveArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11581,7 +11738,7 @@ function readCurveMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CurveMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11679,7 +11836,7 @@ function readCurveMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CurveMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11731,7 +11888,7 @@ function readCurveProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CurveProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11829,7 +11986,7 @@ function readCurvePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CurvePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11926,7 +12083,7 @@ function readCurveSegmentArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CurveSegmentArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -11999,7 +12156,7 @@ function readCylinder(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Cylinder {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12048,7 +12205,7 @@ function readCylindricalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CylindricalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12121,7 +12278,7 @@ function readCylindricalCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CylindricalCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12192,7 +12349,7 @@ function readCylindricalCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CylindricalCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12262,7 +12419,7 @@ function readCylindricalCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CylindricalCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12333,7 +12490,7 @@ function readCylindricalCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.CylindricalCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12405,7 +12562,7 @@ function readDataBlock(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DataBlock {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12439,7 +12596,7 @@ function readDataBlockType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DataBlockType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12472,7 +12629,7 @@ function readDataSource(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DataSource {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], true, options);
@@ -12540,7 +12697,7 @@ function readDataSourceReference(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DataSourceReference {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["owns", N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], false, options);
@@ -12610,7 +12767,7 @@ function readDatePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DatePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12645,7 +12802,7 @@ function readDateTimePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DateTimePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12675,7 +12832,7 @@ function readDatumRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DatumRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12765,7 +12922,7 @@ function readDecimalPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DecimalPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12795,7 +12952,7 @@ function readDefinedByConversion(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DefinedByConversion {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12866,7 +13023,7 @@ function readDefinition(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Definition {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -12922,7 +13079,7 @@ function readDefinitionCollection(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DefinitionCollection {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13000,7 +13157,7 @@ function readDefinitionMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DefinitionMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13230,7 +13387,7 @@ function readDefinitionProxy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DefinitionProxy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13289,7 +13446,7 @@ function readDefinitionProxyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DefinitionProxyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13347,7 +13504,7 @@ function readDefinitionRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DefinitionRef {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["owns", N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], false, options);
@@ -13417,7 +13574,7 @@ function readDegrees(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Degrees {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["direction"], true, options);
@@ -13445,7 +13602,7 @@ function readDegreesType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DegreesType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["direction"], true, options);
@@ -13472,7 +13629,7 @@ function readDerivationUnitTerm(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DerivationUnitTerm {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom", "exponent"], false, options);
@@ -13500,7 +13657,7 @@ function readDerivationUnitTermType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DerivationUnitTermType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom", "exponent"], false, options);
@@ -13527,7 +13684,7 @@ function readDerivedCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DerivedCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13627,7 +13784,7 @@ function readDerivedCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DerivedCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13698,7 +13855,7 @@ function readDerivedCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DerivedCRSType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -13724,7 +13881,7 @@ function readDerivedCRSTypeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DerivedCRSTypeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13823,7 +13980,7 @@ function readDerivedUnit(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DerivedUnit {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -13899,7 +14056,7 @@ function readDescription(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Description {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], true, options);
@@ -13967,7 +14124,7 @@ function readDescriptionReference(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DescriptionReference {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["owns", N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], false, options);
@@ -14037,7 +14194,7 @@ function readDictionary(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Dictionary {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14115,7 +14272,7 @@ function readDictionaryEntry(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DictionaryEntry {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14345,7 +14502,7 @@ function readDirectedEdge(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedEdge {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14426,7 +14583,7 @@ function readDirectedEdgePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedEdgePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14506,7 +14663,7 @@ function readDirectedFace(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedFace {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14587,7 +14744,7 @@ function readDirectedFacePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedFacePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14667,7 +14824,7 @@ function readDirectedNode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedNode {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14748,7 +14905,7 @@ function readDirectedNodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedNodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14828,7 +14985,7 @@ function readDirectedObservation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedObservation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -14932,7 +15089,7 @@ function readDirectedObservationAtDistance(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedObservationAtDistance {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15071,7 +15228,7 @@ function readDirectedTopoSolid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedTopoSolid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15152,7 +15309,7 @@ function readDirectedTopoSolidPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectedTopoSolidPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15232,7 +15389,7 @@ function readDirection(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Direction {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15339,7 +15496,7 @@ function readDirectionDescriptionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectionDescriptionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15390,7 +15547,7 @@ function readDirectionPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectionPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15496,7 +15653,7 @@ function readDirectionVectorType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectionVectorType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15531,7 +15688,7 @@ function readDirectPositionListType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectPositionListType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels", "count"], true, options);
@@ -15578,7 +15735,7 @@ function readDirectPositionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectPositionType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels"], true, options);
@@ -15620,7 +15777,7 @@ function readDirectPositionTypeDefault(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DirectPositionTypeDefault {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels"], true, options);
@@ -15667,7 +15824,7 @@ function readDistance(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Distance {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -15693,7 +15850,7 @@ function readDistancePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DistancePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15723,7 +15880,7 @@ function readDmsAngle(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DmsAngle {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15762,7 +15919,7 @@ function readDMSAngleType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DMSAngleType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15800,7 +15957,7 @@ function readDmsAngleValue(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DmsAngleValue {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15839,7 +15996,7 @@ function readDomainOfValidity(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DomainOfValidity {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -15910,7 +16067,7 @@ function readDomainSet(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DomainSet {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16089,7 +16246,7 @@ function readDQAbsoluteExternalPositionalAccuracy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQAbsoluteExternalPositionalAccuracy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16194,7 +16351,7 @@ function readDQAccuracyOfATimeMeasurement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQAccuracyOfATimeMeasurement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16299,7 +16456,7 @@ function readDQCompletenessCommission(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQCompletenessCommission {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16404,7 +16561,7 @@ function readDQCompletenessOmission(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQCompletenessOmission {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16509,7 +16666,7 @@ function readDQConceptualConsistency(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQConceptualConsistency {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16614,7 +16771,7 @@ function readDQConformanceResult(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQConformanceResult {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16665,7 +16822,7 @@ function readDQDataQuality(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQDataQuality {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16711,7 +16868,7 @@ function readDQDataQualityPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQDataQualityPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16781,7 +16938,7 @@ function readDQDataQualityType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQDataQualityType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16826,7 +16983,7 @@ function readDQDomainConsistency(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQDomainConsistency {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -16931,7 +17088,7 @@ function readDQElementPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQElementPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17050,7 +17207,7 @@ function readDQEvaluationMethodTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQEvaluationMethodTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -17084,7 +17241,7 @@ function readDQEvaluationMethodTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQEvaluationMethodTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17114,7 +17271,7 @@ function readDQFormatConsistency(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQFormatConsistency {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17219,7 +17376,7 @@ function readDQGriddedDataPositionalAccuracy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQGriddedDataPositionalAccuracy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17324,7 +17481,7 @@ function readDQNonQuantitativeAttributeAccuracy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQNonQuantitativeAttributeAccuracy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17429,7 +17586,7 @@ function readDQQuantitativeAttributeAccuracy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQQuantitativeAttributeAccuracy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17534,7 +17691,7 @@ function readDQQuantitativeResult(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQQuantitativeResult {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17594,7 +17751,7 @@ function readDQRelativeInternalPositionalAccuracy(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQRelativeInternalPositionalAccuracy {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17699,7 +17856,7 @@ function readDQResultPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQResultPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17779,7 +17936,7 @@ function readDQScope(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQScope {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17825,7 +17982,7 @@ function readDQScopePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQScopePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17895,7 +18052,7 @@ function readDQScopeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQScopeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -17940,7 +18097,7 @@ function readDQTemporalConsistency(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQTemporalConsistency {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18045,7 +18202,7 @@ function readDQTemporalValidity(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQTemporalValidity {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18150,7 +18307,7 @@ function readDQThematicClassificationCorrectness(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQThematicClassificationCorrectness {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18255,7 +18412,7 @@ function readDQTopologicalConsistency(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DQTopologicalConsistency {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18360,7 +18517,7 @@ function readDSAggregatePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSAggregatePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18455,7 +18612,7 @@ function readDSAssociation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSAssociation {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["id", "uuid"], false, options);
@@ -18485,7 +18642,7 @@ function readDSAssociationTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSAssociationTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -18519,7 +18676,7 @@ function readDSAssociationTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSAssociationTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18549,7 +18706,7 @@ function readDSDataSet(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSDataSet {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18592,7 +18749,7 @@ function readDSDataSetPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSDataSetPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18662,7 +18819,7 @@ function readDSDataSetType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSDataSetType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18704,7 +18861,7 @@ function readDSInitiative(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSInitiative {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18759,7 +18916,7 @@ function readDSInitiativeTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSInitiativeTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -18793,7 +18950,7 @@ function readDSInitiativeTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSInitiativeTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18823,7 +18980,7 @@ function readDSOtherAggregate(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSOtherAggregate {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18878,7 +19035,7 @@ function readDSPlatform(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSPlatform {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18933,7 +19090,7 @@ function readDSProductionSeries(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSProductionSeries {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -18988,7 +19145,7 @@ function readDSSensor(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSSensor {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19043,7 +19200,7 @@ function readDSSeries(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSSeries {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19098,7 +19255,7 @@ function readDSStereoMate(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DSStereoMate {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19153,7 +19310,7 @@ function readDynamicFeature(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DynamicFeature {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19258,7 +19415,7 @@ function readDynamicFeatureCollection(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DynamicFeatureCollection {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19366,7 +19523,7 @@ function readDynamicFeatureMemberType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DynamicFeatureMemberType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19450,7 +19607,7 @@ function readDynamicMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.DynamicMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19535,7 +19692,7 @@ function readEdge(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Edge {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19617,7 +19774,7 @@ function readEdgeOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EdgeOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19715,7 +19872,7 @@ function readEdgeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EdgeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19796,7 +19953,7 @@ function readEllipsoid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Ellipsoid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19867,7 +20024,7 @@ function readEllipsoidalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -19940,7 +20097,7 @@ function readEllipsoidalCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidalCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20011,7 +20168,7 @@ function readEllipsoidalCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidalCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20081,7 +20238,7 @@ function readEllipsoidalCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidalCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20152,7 +20309,7 @@ function readEllipsoidalCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidalCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20224,7 +20381,7 @@ function readEllipsoidElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20286,7 +20443,7 @@ function readEllipsoidRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20357,7 +20514,7 @@ function readEllipsoidType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EllipsoidType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20418,7 +20575,7 @@ function readEngineeringCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EngineeringCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20579,7 +20736,7 @@ function readEngineeringCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EngineeringCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20650,7 +20807,7 @@ function readEngineeringCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EngineeringCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20810,7 +20967,7 @@ function readEngineeringDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EngineeringDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20896,7 +21053,7 @@ function readEngineeringDatumElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EngineeringDatumElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -20967,7 +21124,7 @@ function readEngineeringDatumRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EngineeringDatumRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21038,7 +21195,7 @@ function readEngineeringDatumType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EngineeringDatumType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21123,7 +21280,7 @@ function readEnvelope(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Envelope {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21208,7 +21365,7 @@ function readEnvelopeWithTimePeriod(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EnvelopeWithTimePeriod {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21304,7 +21461,7 @@ function readEXBoundingPolygon(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXBoundingPolygon {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21345,7 +21502,7 @@ function readEXExtent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXExtent {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21413,7 +21570,7 @@ function readEXExtentPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXExtentPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21483,7 +21640,7 @@ function readEXExtentType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXExtentType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21550,7 +21707,7 @@ function readEXGeographicBoundingBox(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXGeographicBoundingBox {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21598,7 +21755,7 @@ function readEXGeographicDescription(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXGeographicDescription {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21637,7 +21794,7 @@ function readEXGeographicExtentPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXGeographicExtentPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21720,7 +21877,7 @@ function readEXSpatialTemporalExtent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXSpatialTemporalExtent {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21759,7 +21916,7 @@ function readEXTemporalExtent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXTemporalExtent {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21793,7 +21950,7 @@ function readEXTemporalExtentPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXTemporalExtentPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21873,7 +22030,7 @@ function readExtentOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ExtentOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -21977,7 +22134,7 @@ function readExterior(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Exterior {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22011,7 +22168,7 @@ function readEXVerticalExtent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXVerticalExtent {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22051,7 +22208,7 @@ function readEXVerticalExtentPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXVerticalExtentPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22121,7 +22278,7 @@ function readEXVerticalExtentType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.EXVerticalExtentType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22160,7 +22317,7 @@ function readFace(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Face {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22249,7 +22406,7 @@ function readFaceOrTopoSolidPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FaceOrTopoSolidPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22329,7 +22486,7 @@ function readFaceType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FaceType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22417,7 +22574,7 @@ function readFeatureArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FeatureArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22481,7 +22638,7 @@ function readFeatureCollection(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FeatureCollection {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22568,7 +22725,7 @@ function readFeatureMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FeatureMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22684,7 +22841,7 @@ function readFeatureMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FeatureMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22749,7 +22906,7 @@ function readFeatureProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FeatureProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22865,7 +23022,7 @@ function readFeaturePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FeaturePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -22980,7 +23137,7 @@ function readFile(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.File {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23038,7 +23195,7 @@ function readFileType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FileType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23095,7 +23252,7 @@ function readFormula(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Formula {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -23123,7 +23280,7 @@ function readFormulaCitation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FormulaCitation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23194,7 +23351,7 @@ function readFormulaType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.FormulaType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23230,7 +23387,7 @@ function readGeneralConversionRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeneralConversionRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23301,7 +23458,7 @@ function readGeneralOperationParameter(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeneralOperationParameter {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23382,7 +23539,7 @@ function readGeneralTransformationRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeneralTransformationRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23453,7 +23610,7 @@ function readGenericMetaData(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GenericMetaData {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23484,7 +23641,7 @@ function readGenericMetaDataType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GenericMetaDataType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23514,7 +23671,7 @@ function readGenericNamePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GenericNamePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23554,7 +23711,7 @@ function readGeocentricCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeocentricCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23635,7 +23792,7 @@ function readGeocentricCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeocentricCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23706,7 +23863,7 @@ function readGeocentricCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeocentricCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23786,7 +23943,7 @@ function readGeodesic(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Geodesic {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23846,7 +24003,7 @@ function readGeodesicString(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodesicString {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -23906,7 +24063,7 @@ function readGeodeticCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24032,7 +24189,7 @@ function readGeodeticCRSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticCRSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24102,7 +24259,7 @@ function readGeodeticCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24227,7 +24384,7 @@ function readGeodeticDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24339,7 +24496,7 @@ function readGeodeticDatumElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticDatumElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24410,7 +24567,7 @@ function readGeodeticDatumPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticDatumPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24480,7 +24637,7 @@ function readGeodeticDatumRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticDatumRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24551,7 +24708,7 @@ function readGeodeticDatumType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeodeticDatumType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24662,7 +24819,7 @@ function readGeographicCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeographicCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24736,7 +24893,7 @@ function readGeographicCRSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeographicCRSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24806,7 +24963,7 @@ function readGeographicCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeographicCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24877,7 +25034,7 @@ function readGeographicCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeographicCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -24950,7 +25107,7 @@ function readGeometricComplex(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeometricComplex {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25035,7 +25192,7 @@ function readGeometricPrimitivePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeometricPrimitivePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25165,7 +25322,7 @@ function readGeometryArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeometryArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25273,7 +25430,7 @@ function readGeometryMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeometryMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25428,7 +25585,7 @@ function readGeometryMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeometryMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25537,7 +25694,7 @@ function readGeometryPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GeometryPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25691,7 +25848,7 @@ function readGMObjectPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GMObjectPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25840,7 +25997,7 @@ function readGMPointPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GMPointPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -25910,7 +26067,7 @@ function readGreenwichLongitude(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GreenwichLongitude {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -25936,7 +26093,7 @@ function readGrid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Grid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26029,7 +26186,7 @@ function readGridCoverage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GridCoverage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26140,7 +26297,7 @@ function readGridDomain(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GridDomain {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26319,7 +26476,7 @@ function readGridEnvelopeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GridEnvelopeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26345,7 +26502,7 @@ function readGridFunction(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GridFunction {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26376,7 +26533,7 @@ function readGridFunctionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GridFunctionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26406,7 +26563,7 @@ function readGridLengthTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GridLengthTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -26433,7 +26590,7 @@ function readGridLimitsType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.GridLimitsType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26456,7 +26613,7 @@ function readGroup(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Group {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26527,7 +26684,7 @@ function readHistory(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.History {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26558,7 +26715,7 @@ function readIdentifier(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Identifier {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -26584,7 +26741,7 @@ function readImageCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ImageCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26700,7 +26857,7 @@ function readImageCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ImageCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26771,7 +26928,7 @@ function readImageCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ImageCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26886,7 +27043,7 @@ function readImageDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ImageDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -26975,7 +27132,7 @@ function readImageDatumElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ImageDatumElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27046,7 +27203,7 @@ function readImageDatumRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ImageDatumRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27117,7 +27274,7 @@ function readImageDatumType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ImageDatumType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27205,7 +27362,7 @@ function readIncludesParameter(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.IncludesParameter {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27286,7 +27443,7 @@ function readIncludesSingleCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.IncludesSingleCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27388,7 +27545,7 @@ function readIncludesValue(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.IncludesValue {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27422,7 +27579,7 @@ function readIndirectEntry(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.IndirectEntry {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27446,7 +27603,7 @@ function readIntegerPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.IntegerPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27476,7 +27633,7 @@ function readInterior(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Interior {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27510,7 +27667,7 @@ function readKnotPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.KnotPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27533,7 +27690,7 @@ function readKnotType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.KnotType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27562,7 +27719,7 @@ function readLanguageCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LanguageCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -27596,7 +27753,7 @@ function readLanguageCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LanguageCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27626,7 +27783,7 @@ function readLength(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Length {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -27652,7 +27809,7 @@ function readLengthType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LengthType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -27677,7 +27834,7 @@ function readLengthTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LengthTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -27704,7 +27861,7 @@ function readLILineage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LILineage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27765,7 +27922,7 @@ function readLILineagePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LILineagePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27835,7 +27992,7 @@ function readLILineageType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LILineageType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27895,7 +28052,7 @@ function readLinearCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LinearCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -27968,7 +28125,7 @@ function readLinearCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LinearCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28039,7 +28196,7 @@ function readLinearCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LinearCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28109,7 +28266,7 @@ function readLinearCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LinearCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28180,7 +28337,7 @@ function readLinearCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LinearCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28252,7 +28409,7 @@ function readLinearRing(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LinearRing {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28354,7 +28511,7 @@ function readLineString(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LineString {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28456,7 +28613,7 @@ function readLineStringSegment(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LineStringSegment {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28524,7 +28681,7 @@ function readLineStringSegmentArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LineStringSegmentArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28551,7 +28708,7 @@ function readLineStringSegmentType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LineStringSegmentType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28618,7 +28775,7 @@ function readLIProcessStep(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LIProcessStep {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28698,7 +28855,7 @@ function readLIProcessStepPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LIProcessStepPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28768,7 +28925,7 @@ function readLIProcessStepType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LIProcessStepType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28847,7 +29004,7 @@ function readLISource(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LISource {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28923,7 +29080,7 @@ function readLISourcePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LISourcePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -28993,7 +29150,7 @@ function readLISourceType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LISourceType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29068,7 +29225,7 @@ function readLocalisedCharacterString(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocalisedCharacterString {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["id", "locale"], true, options);
@@ -29101,7 +29258,7 @@ function readLocalisedCharacterStringPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocalisedCharacterStringPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29171,7 +29328,7 @@ function readLocalisedCharacterStringPropertyTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocalisedCharacterStringPropertyTypeTyped {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29243,7 +29400,7 @@ function readLocalisedCharacterStringType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocalisedCharacterStringType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["id", "locale"], true, options);
@@ -29275,7 +29432,7 @@ function readLocalName(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocalName {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -29303,7 +29460,7 @@ function readLocation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Location {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29468,7 +29625,7 @@ function readLocationKeyWord(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocationKeyWord {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -29496,7 +29653,7 @@ function readLocationName(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocationName {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -29524,7 +29681,7 @@ function readLocationReference(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocationReference {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["owns", N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], false, options);
@@ -29594,7 +29751,7 @@ function readLocationString(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.LocationString {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], true, options);
@@ -29662,7 +29819,7 @@ function readMappingRule(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MappingRule {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], true, options);
@@ -29730,7 +29887,7 @@ function readMappingRuleType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MappingRuleType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29760,7 +29917,7 @@ function readMaximalComplex(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MaximalComplex {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29831,7 +29988,7 @@ function readMDAggregateInformation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDAggregateInformation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29880,7 +30037,7 @@ function readMDAggregateInformationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDAggregateInformationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29950,7 +30107,7 @@ function readMDAggregateInformationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDAggregateInformationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -29998,7 +30155,7 @@ function readMDApplicationSchemaInformation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDApplicationSchemaInformation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30102,7 +30259,7 @@ function readMDApplicationSchemaInformationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDApplicationSchemaInformationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30172,7 +30329,7 @@ function readMDApplicationSchemaInformationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDApplicationSchemaInformationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30275,7 +30432,7 @@ function readMDBand(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDBand {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30367,7 +30524,7 @@ function readMDBrowseGraphic(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDBrowseGraphic {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30444,7 +30601,7 @@ function readMDBrowseGraphicPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDBrowseGraphicPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30514,7 +30671,7 @@ function readMDBrowseGraphicType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDBrowseGraphicType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30590,7 +30747,7 @@ function readMDCellGeometryCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDCellGeometryCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -30624,7 +30781,7 @@ function readMDCellGeometryCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDCellGeometryCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30654,7 +30811,7 @@ function readMDCharacterSetCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDCharacterSetCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -30688,7 +30845,7 @@ function readMDCharacterSetCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDCharacterSetCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30718,7 +30875,7 @@ function readMDClassificationCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDClassificationCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -30752,7 +30909,7 @@ function readMDClassificationCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDClassificationCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30782,7 +30939,7 @@ function readMDConstraints(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDConstraints {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30828,7 +30985,7 @@ function readMDConstraintsPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDConstraintsPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30911,7 +31068,7 @@ function readMDContentInformationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDContentInformationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -30994,7 +31151,7 @@ function readMDCoverageContentTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDCoverageContentTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -31028,7 +31185,7 @@ function readMDCoverageContentTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDCoverageContentTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31058,7 +31215,7 @@ function readMDCoverageDescription(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDCoverageDescription {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31102,7 +31259,7 @@ function readMDDataIdentification(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDataIdentification {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31324,7 +31481,7 @@ function readMDDatatypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDatatypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -31358,7 +31515,7 @@ function readMDDatatypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDatatypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31388,7 +31545,7 @@ function readMDDigitalTransferOptions(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDigitalTransferOptions {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31452,7 +31609,7 @@ function readMDDigitalTransferOptionsPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDigitalTransferOptionsPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31522,7 +31679,7 @@ function readMDDigitalTransferOptionsType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDigitalTransferOptionsType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31585,7 +31742,7 @@ function readMDDimension(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDimension {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31627,7 +31784,7 @@ function readMDDimensionNameTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDimensionNameTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -31661,7 +31818,7 @@ function readMDDimensionNameTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDimensionNameTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31691,7 +31848,7 @@ function readMDDimensionPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDimensionPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31761,7 +31918,7 @@ function readMDDimensionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDimensionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31802,7 +31959,7 @@ function readMDDistribution(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDistribution {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31854,7 +32011,7 @@ function readMDDistributionPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDistributionPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31924,7 +32081,7 @@ function readMDDistributionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDistributionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -31975,7 +32132,7 @@ function readMDDistributionUnits(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDistributionUnits {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -32009,7 +32166,7 @@ function readMDDistributor(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDistributor {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32064,7 +32221,7 @@ function readMDDistributorPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDistributorPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32134,7 +32291,7 @@ function readMDDistributorType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDDistributorType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32188,7 +32345,7 @@ function readMDExtendedElementInformation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDExtendedElementInformation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32371,7 +32528,7 @@ function readMDExtendedElementInformationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDExtendedElementInformationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32441,7 +32598,7 @@ function readMDExtendedElementInformationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDExtendedElementInformationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32623,7 +32780,7 @@ function readMDFeatureCatalogueDescription(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDFeatureCatalogueDescription {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32689,7 +32846,7 @@ function readMDFormat(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDFormat {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32803,7 +32960,7 @@ function readMDFormatPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDFormatPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32873,7 +33030,7 @@ function readMDFormatType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDFormatType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -32986,7 +33143,7 @@ function readMDGeometricObjects(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGeometricObjects {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33025,7 +33182,7 @@ function readMDGeometricObjectsPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGeometricObjectsPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33095,7 +33252,7 @@ function readMDGeometricObjectsType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGeometricObjectsType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33133,7 +33290,7 @@ function readMDGeometricObjectTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGeometricObjectTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -33167,7 +33324,7 @@ function readMDGeometricObjectTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGeometricObjectTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33197,7 +33354,7 @@ function readMDGeorectified(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGeorectified {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33309,7 +33466,7 @@ function readMDGeoreferenceable(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGeoreferenceable {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33388,7 +33545,7 @@ function readMDGridSpatialRepresentation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDGridSpatialRepresentation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33435,7 +33592,7 @@ function readMDIdentificationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDIdentificationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33515,7 +33672,7 @@ function readMDIdentifier(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDIdentifier {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33565,7 +33722,7 @@ function readMDIdentifierPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDIdentifierPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33645,7 +33802,7 @@ function readMDImageDescription(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDImageDescription {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33749,7 +33906,7 @@ function readMDImagingConditionCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDImagingConditionCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -33783,7 +33940,7 @@ function readMDImagingConditionCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDImagingConditionCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33813,7 +33970,7 @@ function readMDKeywords(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDKeywords {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33867,7 +34024,7 @@ function readMDKeywordsPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDKeywordsPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33937,7 +34094,7 @@ function readMDKeywordsType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDKeywordsType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -33990,7 +34147,7 @@ function readMDKeywordTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDKeywordTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -34024,7 +34181,7 @@ function readMDKeywordTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDKeywordTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34054,7 +34211,7 @@ function readMDLegalConstraints(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDLegalConstraints {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34129,7 +34286,7 @@ function readMDMaintenanceFrequencyCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMaintenanceFrequencyCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -34163,7 +34320,7 @@ function readMDMaintenanceFrequencyCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMaintenanceFrequencyCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34193,7 +34350,7 @@ function readMDMaintenanceInformation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMaintenanceInformation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34273,7 +34430,7 @@ function readMDMaintenanceInformationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMaintenanceInformationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34343,7 +34500,7 @@ function readMDMaintenanceInformationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMaintenanceInformationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34422,7 +34579,7 @@ function readMDMedium(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMedium {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34509,7 +34666,7 @@ function readMDMediumFormatCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMediumFormatCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -34543,7 +34700,7 @@ function readMDMediumFormatCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMediumFormatCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34573,7 +34730,7 @@ function readMDMediumNameCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMediumNameCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -34607,7 +34764,7 @@ function readMDMediumNameCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMediumNameCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34637,7 +34794,7 @@ function readMDMediumPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMediumPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34707,7 +34864,7 @@ function readMDMediumType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMediumType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -34793,7 +34950,7 @@ function readMDMetadata(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMetadata {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35092,7 +35249,7 @@ function readMDMetadataExtensionInformation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMetadataExtensionInformation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35135,7 +35292,7 @@ function readMDMetadataExtensionInformationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMetadataExtensionInformationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35205,7 +35362,7 @@ function readMDMetadataExtensionInformationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMetadataExtensionInformationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35247,7 +35404,7 @@ function readMDMetadataPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMetadataPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35317,7 +35474,7 @@ function readMDMetadataType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDMetadataType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35615,7 +35772,7 @@ function readMDObligationCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDObligationCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -35638,7 +35795,7 @@ function readMDObligationCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDObligationCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35668,7 +35825,7 @@ function readMDPixelOrientationCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDPixelOrientationCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -35691,7 +35848,7 @@ function readMDPixelOrientationCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDPixelOrientationCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35721,7 +35878,7 @@ function readMDPortrayalCatalogueReference(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDPortrayalCatalogueReference {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35757,7 +35914,7 @@ function readMDPortrayalCatalogueReferencePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDPortrayalCatalogueReferencePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35827,7 +35984,7 @@ function readMDPortrayalCatalogueReferenceType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDPortrayalCatalogueReferenceType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35862,7 +36019,7 @@ function readMDProgressCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDProgressCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -35896,7 +36053,7 @@ function readMDProgressCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDProgressCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35926,7 +36083,7 @@ function readMDRangeDimension(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDRangeDimension {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -35978,7 +36135,7 @@ function readMDRangeDimensionPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDRangeDimensionPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36058,7 +36215,7 @@ function readMDReferenceSystem(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDReferenceSystem {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36094,7 +36251,7 @@ function readMDReferenceSystemPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDReferenceSystemPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36164,7 +36321,7 @@ function readMDReferenceSystemType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDReferenceSystemType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36199,7 +36356,7 @@ function readMDRepresentativeFraction(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDRepresentativeFraction {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36233,7 +36390,7 @@ function readMDRepresentativeFractionPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDRepresentativeFractionPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36303,7 +36460,7 @@ function readMDRepresentativeFractionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDRepresentativeFractionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36336,7 +36493,7 @@ function readMDResolution(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDResolution {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36367,7 +36524,7 @@ function readMDResolutionPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDResolutionPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36397,7 +36554,7 @@ function readMDResolutionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDResolutionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36427,7 +36584,7 @@ function readMDRestrictionCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDRestrictionCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -36461,7 +36618,7 @@ function readMDRestrictionCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDRestrictionCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36491,7 +36648,7 @@ function readMDScopeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDScopeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -36525,7 +36682,7 @@ function readMDScopeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDScopeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36555,7 +36712,7 @@ function readMDScopeDescription(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDScopeDescription {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36668,7 +36825,7 @@ function readMDScopeDescriptionPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDScopeDescriptionPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36698,7 +36855,7 @@ function readMDScopeDescriptionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDScopeDescriptionType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36810,7 +36967,7 @@ function readMDSecurityConstraints(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDSecurityConstraints {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -36907,7 +37064,7 @@ function readMDServiceIdentification(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDServiceIdentification {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37049,7 +37206,7 @@ function readMDSpatialRepresentationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDSpatialRepresentationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37135,7 +37292,7 @@ function readMDSpatialRepresentationTypeCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDSpatialRepresentationTypeCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -37169,7 +37326,7 @@ function readMDSpatialRepresentationTypeCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDSpatialRepresentationTypeCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37199,7 +37356,7 @@ function readMDStandardOrderProcess(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDStandardOrderProcess {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37283,7 +37440,7 @@ function readMDStandardOrderProcessPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDStandardOrderProcessPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37353,7 +37510,7 @@ function readMDStandardOrderProcessType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDStandardOrderProcessType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37436,7 +37593,7 @@ function readMDTopicCategoryCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDTopicCategoryCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -37459,7 +37616,7 @@ function readMDTopicCategoryCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDTopicCategoryCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37489,7 +37646,7 @@ function readMDTopologyLevelCode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDTopologyLevelCode {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeList", "codeListValue", "codeSpace"], true, options);
@@ -37523,7 +37680,7 @@ function readMDTopologyLevelCodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDTopologyLevelCodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37553,7 +37710,7 @@ function readMDUsage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDUsage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37624,7 +37781,7 @@ function readMDUsagePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDUsagePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37694,7 +37851,7 @@ function readMDUsageType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDUsageType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37764,7 +37921,7 @@ function readMDVectorSpatialRepresentation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MDVectorSpatialRepresentation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37807,7 +37964,7 @@ function readMeasure(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Measure {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -37833,7 +37990,7 @@ function readMeasureElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MeasureElement {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -37859,7 +38016,7 @@ function readMeasureListType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MeasureListType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -37884,7 +38041,7 @@ function readMeasurePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MeasurePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -37933,7 +38090,7 @@ function readMeasureType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MeasureType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -37958,7 +38115,7 @@ function readMeasureTypeDefault(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MeasureTypeDefault {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -37988,7 +38145,7 @@ function readMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Member {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38064,7 +38221,7 @@ function readMemberName(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MemberName {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38112,7 +38269,7 @@ function readMemberNamePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MemberNamePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38182,7 +38339,7 @@ function readMemberNameType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MemberNameType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38229,7 +38386,7 @@ function readMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Members {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38696,7 +38853,7 @@ function readMetaDataProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MetaDataProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38772,7 +38929,7 @@ function readMetaDataPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MetaDataPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38847,7 +39004,7 @@ function readMethod(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Method {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -38918,7 +39075,7 @@ function readMethodFormula(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MethodFormula {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -38946,7 +39103,7 @@ function readMovingObjectStatus(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MovingObjectStatus {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -39170,7 +39327,7 @@ function readMovingObjectStatusType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MovingObjectStatusType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -39393,7 +39550,7 @@ function readMultiCenterLineOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCenterLineOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -39469,7 +39626,7 @@ function readMultiCenterOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCenterOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -39545,7 +39702,7 @@ function readMultiCoverage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCoverage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -39621,7 +39778,7 @@ function readMultiCurve(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCurve {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -39713,7 +39870,7 @@ function readMultiCurveCoverage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCurveCoverage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -39824,7 +39981,7 @@ function readMultiCurveDomain(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCurveDomain {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40003,7 +40160,7 @@ function readMultiCurveProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCurveProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40079,7 +40236,7 @@ function readMultiCurveType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiCurveType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40170,7 +40327,7 @@ function readMultiEdgeOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiEdgeOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40246,7 +40403,7 @@ function readMultiExtentOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiExtentOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40322,7 +40479,7 @@ function readMultiGeometry(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiGeometry {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40414,7 +40571,7 @@ function readMultiGeometryProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiGeometryProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40509,7 +40666,7 @@ function readMultiLocation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiLocation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40585,7 +40742,7 @@ function readMultiplicity(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Multiplicity {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40621,7 +40778,7 @@ function readMultiplicityRange(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiplicityRange {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40658,7 +40815,7 @@ function readMultiplicityRangePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiplicityRangePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40728,7 +40885,7 @@ function readMultiplicityRangeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiplicityRangeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40764,7 +40921,7 @@ function readMultiPoint(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiPoint {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40856,7 +41013,7 @@ function readMultiPointCoverage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiPointCoverage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -40967,7 +41124,7 @@ function readMultiPointDomain(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiPointDomain {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41146,7 +41303,7 @@ function readMultiPointProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiPointProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41222,7 +41379,7 @@ function readMultiPointType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiPointType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41313,7 +41470,7 @@ function readMultiPosition(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiPosition {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41389,7 +41546,7 @@ function readMultiSolid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSolid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41481,7 +41638,7 @@ function readMultiSolidCoverage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSolidCoverage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41592,7 +41749,7 @@ function readMultiSolidDomain(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSolidDomain {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41771,7 +41928,7 @@ function readMultiSolidProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSolidProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41847,7 +42004,7 @@ function readMultiSolidType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSolidType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -41938,7 +42095,7 @@ function readMultiSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSurface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42030,7 +42187,7 @@ function readMultiSurfaceCoverage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSurfaceCoverage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42141,7 +42298,7 @@ function readMultiSurfaceDomain(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSurfaceDomain {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42320,7 +42477,7 @@ function readMultiSurfaceProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSurfaceProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42396,7 +42553,7 @@ function readMultiSurfaceType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.MultiSurfaceType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42487,7 +42644,7 @@ function readName(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Name {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -42515,7 +42672,7 @@ function readNode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Node {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42592,7 +42749,7 @@ function readNodeOrEdgePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.NodeOrEdgePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42672,7 +42829,7 @@ function readNodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.NodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42747,7 +42904,7 @@ function readNodeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.NodeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42823,7 +42980,7 @@ function readNull(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Null {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], true, options);
@@ -42846,7 +43003,7 @@ function readObjectReferencePropertyTypeDefault(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ObjectReferencePropertyTypeDefault {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "uuidref", N181], false, options);
@@ -42915,7 +43072,7 @@ function readObliqueCartesianCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ObliqueCartesianCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -42988,7 +43145,7 @@ function readObliqueCartesianCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ObliqueCartesianCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43058,7 +43215,7 @@ function readObliqueCartesianCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ObliqueCartesianCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43129,7 +43286,7 @@ function readObliqueCartesianCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ObliqueCartesianCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43201,7 +43358,7 @@ function readObservation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Observation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43302,7 +43459,7 @@ function readOffsetCurve(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OffsetCurve {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43349,7 +43506,7 @@ function readOperationMethod(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationMethod {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43455,7 +43612,7 @@ function readOperationMethodRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationMethodRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43526,7 +43683,7 @@ function readOperationMethodType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationMethodType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43631,7 +43788,7 @@ function readOperationParameter(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationParameter {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43702,7 +43859,7 @@ function readOperationParameterElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationParameterElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43763,7 +43920,7 @@ function readOperationParameterGroup(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationParameterGroup {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43847,7 +44004,7 @@ function readOperationParameterGroupRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationParameterGroupRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -43918,7 +44075,7 @@ function readOperationParameterGroupType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationParameterGroupType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44001,7 +44158,7 @@ function readOperationParameterRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationParameterRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44072,7 +44229,7 @@ function readOperationParameterType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationParameterType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44132,7 +44289,7 @@ function readOperationRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OperationRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44213,7 +44370,7 @@ function readOrientableCurve(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OrientableCurve {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44296,7 +44453,7 @@ function readOrientableSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.OrientableSurface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44379,7 +44536,7 @@ function readParameter(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Parameter {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44460,7 +44617,7 @@ function readParameterValue(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ParameterValue {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44494,7 +44651,7 @@ function readParameterValueElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ParameterValueElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44568,7 +44725,7 @@ function readParameterValueGroup(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ParameterValueGroup {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44617,7 +44774,7 @@ function readPassThroughOperation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PassThroughOperation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44731,7 +44888,7 @@ function readPassThroughOperationRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PassThroughOperationRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44802,7 +44959,7 @@ function readPassThroughOperationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PassThroughOperationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44915,7 +45072,7 @@ function readPatches(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Patches {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -44962,7 +45119,7 @@ function readPixelInCell(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PixelInCell {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -44988,7 +45145,7 @@ function readPoint(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Point {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45073,7 +45230,7 @@ function readPointArrayProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointArrayProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45106,7 +45263,7 @@ function readPointArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45138,7 +45295,7 @@ function readPointMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45214,7 +45371,7 @@ function readPointMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45247,7 +45404,7 @@ function readPointProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45323,7 +45480,7 @@ function readPointPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45398,7 +45555,7 @@ function readPointRep(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointRep {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45474,7 +45631,7 @@ function readPointType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PointType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45558,7 +45715,7 @@ function readPolarCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolarCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45631,7 +45788,7 @@ function readPolarCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolarCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45702,7 +45859,7 @@ function readPolarCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolarCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45772,7 +45929,7 @@ function readPolarCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolarCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45843,7 +46000,7 @@ function readPolarCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolarCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -45915,7 +46072,7 @@ function readPolygon(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Polygon {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46002,7 +46159,7 @@ function readPolygonPatch(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolygonPatch {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46040,7 +46197,7 @@ function readPolygonPatches(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolygonPatches {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46087,7 +46244,7 @@ function readPolyhedralSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PolyhedralSurface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46178,7 +46335,7 @@ function readPos(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Pos {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels"], true, options);
@@ -46221,7 +46378,7 @@ function readPosition(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Position {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46297,7 +46454,7 @@ function readPosList(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PosList {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels", "count"], true, options);
@@ -46345,7 +46502,7 @@ function readPrimeMeridian(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PrimeMeridian {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46416,7 +46573,7 @@ function readPrimeMeridianElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PrimeMeridianElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46475,7 +46632,7 @@ function readPrimeMeridianRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PrimeMeridianRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46546,7 +46703,7 @@ function readPrimeMeridianType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PrimeMeridianType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46604,7 +46761,7 @@ function readPriorityLocation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PriorityLocation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46774,7 +46931,7 @@ function readProcedurePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ProcedurePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46889,7 +47046,7 @@ function readProjectedCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ProjectedCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -46993,7 +47150,7 @@ function readProjectedCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ProjectedCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47064,7 +47221,7 @@ function readProjectedCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ProjectedCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47167,7 +47324,7 @@ function readPTFreeText(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PTFreeText {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47203,7 +47360,7 @@ function readPTFreeTextPropertyTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PTFreeTextPropertyTypeTyped {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47340,7 +47497,7 @@ function readPTFreeTextType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PTFreeTextType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47375,7 +47532,7 @@ function readPTLocale(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PTLocale {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47417,7 +47574,7 @@ function readPTLocaleContainer(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PTLocaleContainer {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47470,7 +47627,7 @@ function readPTLocalePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PTLocalePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47540,7 +47697,7 @@ function readPTLocaleType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.PTLocaleType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47581,7 +47738,7 @@ function readQuantity(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Quantity {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom", "nilReason"], true, options);
@@ -47612,7 +47769,7 @@ function readQuantityExtent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.QuantityExtent {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -47638,7 +47795,7 @@ function readQuantityList(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.QuantityList {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -47664,7 +47821,7 @@ function readQuantityNil(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.QuantityNil {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [], false, options);
@@ -47687,7 +47844,7 @@ function readQuantityType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.QuantityType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], true, options);
@@ -47755,7 +47912,7 @@ function readQuantityTypeReference(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.QuantityTypeReference {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["owns", N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], false, options);
@@ -47825,7 +47982,7 @@ function readRangeMeaning(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RangeMeaning {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -47851,7 +48008,7 @@ function readRangeParameters(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RangeParameters {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47927,7 +48084,7 @@ function readRangeSet(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RangeSet {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -47985,7 +48142,7 @@ function readRangeSetType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RangeSetType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48042,7 +48199,7 @@ function readRealPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RealPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48072,7 +48229,7 @@ function readRecordElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RecordElement {
   const v1 = otherAttributes(element, scope, []);
   const children = childElements(element, scope, options);
@@ -48103,7 +48260,7 @@ function readRecordPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RecordPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48173,7 +48330,7 @@ function readRecordType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RecordType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6], true, options);
@@ -48231,7 +48388,7 @@ function readRecordTypePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RecordTypePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48261,7 +48418,7 @@ function readRecordTypeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RecordTypeType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6], true, options);
@@ -48318,7 +48475,7 @@ function readRectangle(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Rectangle {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48347,7 +48504,7 @@ function readRectifiedGrid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RectifiedGrid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48448,7 +48605,7 @@ function readRectifiedGridCoverage(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RectifiedGridCoverage {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48559,7 +48716,7 @@ function readRectifiedGridDomain(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RectifiedGridDomain {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48738,7 +48895,7 @@ function readReferenceSystemRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ReferenceSystemRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -48843,7 +49000,7 @@ function readReferenceType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ReferenceType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["owns", N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], false, options);
@@ -48912,7 +49069,7 @@ function readRelatedTimeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RelatedTimeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49008,7 +49165,7 @@ function readResultOf(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ResultOf {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49084,7 +49241,7 @@ function readResultType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ResultType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49159,7 +49316,7 @@ function readRing(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Ring {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49244,7 +49401,7 @@ function readRoughConversionToPreferredUnit(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RoughConversionToPreferredUnit {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49278,7 +49435,7 @@ function readRSIdentifier(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RSIdentifier {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49360,7 +49517,7 @@ function readRSIdentifierPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RSIdentifierPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49430,7 +49587,7 @@ function readRSIdentifierType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.RSIdentifierType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49511,7 +49668,7 @@ function readScale(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Scale {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -49537,7 +49694,7 @@ function readScaleTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ScaleTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -49564,7 +49721,7 @@ function readSCCRSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SCCRSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49668,7 +49825,7 @@ function readScopedName(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ScopedName {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["codeSpace"], true, options);
@@ -49696,7 +49853,7 @@ function readSecondDefiningParameter(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SecondDefiningParameter {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49720,7 +49877,7 @@ function readSecondDefiningParameterElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SecondDefiningParameterElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49788,7 +49945,7 @@ function readSegments(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Segments {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -49862,7 +50019,7 @@ function readSemiMajorAxis(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SemiMajorAxis {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -49888,7 +50045,7 @@ function readSequenceRuleType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SequenceRuleType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["order", "axisOrder"], true, options);
@@ -49920,7 +50077,7 @@ function readShell(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Shell {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50005,7 +50162,7 @@ function readShellPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ShellPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50028,7 +50185,7 @@ function readShellType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ShellType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50112,7 +50269,7 @@ function readSingleCRSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SingleCRSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50213,7 +50370,7 @@ function readSingleCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SingleCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50315,7 +50472,7 @@ function readSingleOperationRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SingleOperationRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50399,7 +50556,7 @@ function readSolid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Solid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50486,7 +50643,7 @@ function readSolidArrayProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SolidArrayProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50526,7 +50683,7 @@ function readSolidArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SolidArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50565,7 +50722,7 @@ function readSolidMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SolidMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50651,7 +50808,7 @@ function readSolidMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SolidMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50691,7 +50848,7 @@ function readSolidProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SolidProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50777,7 +50934,7 @@ function readSolidPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SolidPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50862,7 +51019,7 @@ function readSourceCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SourceCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -50967,7 +51124,7 @@ function readSpeedTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SpeedTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -50994,7 +51151,7 @@ function readSphere(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Sphere {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51043,7 +51200,7 @@ function readSphericalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SphericalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51116,7 +51273,7 @@ function readSphericalCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SphericalCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51187,7 +51344,7 @@ function readSphericalCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SphericalCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51257,7 +51414,7 @@ function readSphericalCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SphericalCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51328,7 +51485,7 @@ function readSphericalCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SphericalCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51400,7 +51557,7 @@ function readStatus(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Status {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], true, options);
@@ -51468,7 +51625,7 @@ function readStatusReference(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.StatusReference {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["owns", N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], false, options);
@@ -51538,7 +51695,7 @@ function readStringOrRefType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.StringOrRefType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], [N0, N1, N2, N3, N4, N5, N6, "nilReason", N7], true, options);
@@ -51605,7 +51762,7 @@ function readSubComplex(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SubComplex {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51676,7 +51833,7 @@ function readSubject(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Subject {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51876,7 +52033,7 @@ function readSuperComplex(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SuperComplex {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -51947,7 +52104,7 @@ function readSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Surface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52038,7 +52195,7 @@ function readSurfaceArrayProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SurfaceArrayProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52096,7 +52253,7 @@ function readSurfaceArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SurfaceArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52153,7 +52310,7 @@ function readSurfaceMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SurfaceMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52257,7 +52414,7 @@ function readSurfaceMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SurfaceMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52315,7 +52472,7 @@ function readSurfaceProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SurfaceProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52419,7 +52576,7 @@ function readSurfacePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.SurfacePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52522,7 +52679,7 @@ function readTarget(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Target {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52722,7 +52879,7 @@ function readTargetCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TargetCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52827,7 +52984,7 @@ function readTemporalCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52928,7 +53085,7 @@ function readTemporalCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -52999,7 +53156,7 @@ function readTemporalCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53099,7 +53256,7 @@ function readTemporalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53172,7 +53329,7 @@ function readTemporalCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53242,7 +53399,7 @@ function readTemporalCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53313,7 +53470,7 @@ function readTemporalCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53385,7 +53542,7 @@ function readTemporalDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53454,7 +53611,7 @@ function readTemporalDatumElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalDatumElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53525,7 +53682,7 @@ function readTemporalDatumRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalDatumRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53596,7 +53753,7 @@ function readTemporalDatumType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TemporalDatumType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53664,7 +53821,7 @@ function readTimeCalendar(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCalendar {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53728,7 +53885,7 @@ function readTimeCalendarEra(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCalendarEra {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53796,7 +53953,7 @@ function readTimeCalendarEraPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCalendarEraPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53871,7 +54028,7 @@ function readTimeCalendarEraType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCalendarEraType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -53938,7 +54095,7 @@ function readTimeCalendarPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCalendarPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54013,7 +54170,7 @@ function readTimeCalendarType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCalendarType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54076,7 +54233,7 @@ function readTimeClock(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeClock {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54151,7 +54308,7 @@ function readTimeCoordinateSystem(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCoordinateSystem {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54223,7 +54380,7 @@ function readTimeCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54296,7 +54453,7 @@ function readTimeCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54367,7 +54524,7 @@ function readTimeCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54439,7 +54596,7 @@ function readTimeEdge(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeEdge {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54517,7 +54674,7 @@ function readTimeEdgePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeEdgePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54592,7 +54749,7 @@ function readTimeEdgeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeEdgeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54669,7 +54826,7 @@ function readTimeInstant(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeInstant {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54739,7 +54896,7 @@ function readTimeInstantPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeInstantPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54814,7 +54971,7 @@ function readTimeInstantType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeInstantType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -54883,7 +55040,7 @@ function readTimeInterval(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeInterval {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["unit", "radix", "factor"], true, options);
@@ -54919,7 +55076,7 @@ function readTimeIntervalLengthType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeIntervalLengthType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["unit", "radix", "factor"], true, options);
@@ -54954,7 +55111,7 @@ function readTimeNode(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeNode {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55040,7 +55197,7 @@ function readTimeNodePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeNodePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55115,7 +55272,7 @@ function readTimeNodeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeNodeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55200,7 +55357,7 @@ function readTimeOrdinalEra(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeOrdinalEra {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55290,7 +55447,7 @@ function readTimeOrdinalEraPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeOrdinalEraPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55365,7 +55522,7 @@ function readTimeOrdinalEraType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeOrdinalEraType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55454,7 +55611,7 @@ function readTimeOrdinalReferenceSystem(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeOrdinalReferenceSystem {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55518,7 +55675,7 @@ function readTimePeriod(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimePeriod {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55615,7 +55772,7 @@ function readTimePeriodPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimePeriodPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55690,7 +55847,7 @@ function readTimePeriodType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimePeriodType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55786,7 +55943,7 @@ function readTimePosition(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimePosition {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["frame", "calendarEraName", "indeterminatePosition"], true, options);
@@ -55824,7 +55981,7 @@ function readTimePositionType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimePositionType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["frame", "calendarEraName", "indeterminatePosition"], true, options);
@@ -55861,7 +56018,7 @@ function readTimePrimitivePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimePrimitivePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -55952,7 +56109,7 @@ function readTimeReferenceSystem(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeReferenceSystem {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56011,7 +56168,7 @@ function readTimeTopologyComplex(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeTopologyComplex {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56071,7 +56228,7 @@ function readTimeTopologyPrimitivePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeTopologyPrimitivePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56156,7 +56313,7 @@ function readTimeTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TimeTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -56183,7 +56340,7 @@ function readTin(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Tin {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56294,7 +56451,7 @@ function readTinTypeControlPoint(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TinTypeControlPoint {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56333,7 +56490,7 @@ function readTMPeriodDurationPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TMPeriodDurationPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56363,7 +56520,7 @@ function readTMPrimitivePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TMPrimitivePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56449,7 +56606,7 @@ function readTopoComplex(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoComplex {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56543,7 +56700,7 @@ function readTopoComplexProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoComplexProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56614,7 +56771,7 @@ function readTopoComplexPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoComplexPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56684,7 +56841,7 @@ function readTopoComplexType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoComplexType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56777,7 +56934,7 @@ function readTopoCurve(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoCurve {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56842,7 +56999,7 @@ function readTopoCurveProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoCurveProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56871,7 +57028,7 @@ function readTopoCurveType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoCurveType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56935,7 +57092,7 @@ function readTopoPoint(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoPoint {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -56993,7 +57150,7 @@ function readTopoPointProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoPointProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57022,7 +57179,7 @@ function readTopoPointType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoPointType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57079,7 +57236,7 @@ function readTopoPrimitiveArrayAssociationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoPrimitiveArrayAssociationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57124,7 +57281,7 @@ function readTopoPrimitiveMember(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoPrimitiveMember {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57216,7 +57373,7 @@ function readTopoPrimitiveMembers(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoPrimitiveMembers {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57262,7 +57419,7 @@ function readTopoPrimitiveMemberType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoPrimitiveMemberType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57353,7 +57510,7 @@ function readTopoSolid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoSolid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57435,7 +57592,7 @@ function readTopoSolidPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoSolidPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57510,7 +57667,7 @@ function readTopoSolidType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoSolidType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57591,7 +57748,7 @@ function readTopoSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoSurface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57656,7 +57813,7 @@ function readTopoSurfaceProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoSurfaceProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57685,7 +57842,7 @@ function readTopoSurfaceType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoSurfaceType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57749,7 +57906,7 @@ function readTopoVolume(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoVolume {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57814,7 +57971,7 @@ function readTopoVolumeProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoVolumeProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57843,7 +58000,7 @@ function readTopoVolumeType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TopoVolumeType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57907,7 +58064,7 @@ function readTrack(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Track {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -57938,7 +58095,7 @@ function readTransformation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Transformation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58050,7 +58207,7 @@ function readTransformationRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TransformationRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58121,7 +58278,7 @@ function readTransformationType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TransformationType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58232,7 +58389,7 @@ function readTriangle(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Triangle {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58261,7 +58418,7 @@ function readTrianglePatches(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TrianglePatches {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58308,7 +58465,7 @@ function readTriangulatedSurface(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TriangulatedSurface {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58399,7 +58556,7 @@ function readTupleList(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TupleList {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["decimal", "cs", "ts"], true, options);
@@ -58437,7 +58594,7 @@ function readTypeName(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TypeName {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58482,7 +58639,7 @@ function readTypeNamePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TypeNamePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58552,7 +58709,7 @@ function readTypeNameType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.TypeNameType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58596,7 +58753,7 @@ function readUnitDefinition(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UnitDefinition {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58667,7 +58824,7 @@ function readUnitOfMeasure(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UnitOfMeasure {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], false, options);
@@ -58690,7 +58847,7 @@ function readUnitOfMeasurePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UnitOfMeasurePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58776,7 +58933,7 @@ function readUnlimitedInteger(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UnlimitedInteger {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["isInfinite"], true, options);
@@ -58804,7 +58961,7 @@ function readUnlimitedIntegerPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UnlimitedIntegerPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58834,7 +58991,7 @@ function readUnlimitedIntegerType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UnlimitedIntegerType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["isInfinite"], true, options);
@@ -58861,7 +59018,7 @@ function readUomLengthPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UomLengthPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58947,7 +59104,7 @@ function readURLPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.URLPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -58977,7 +59134,7 @@ function readUserDefinedCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UserDefinedCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59050,7 +59207,7 @@ function readUserDefinedCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UserDefinedCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59121,7 +59278,7 @@ function readUserDefinedCSPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UserDefinedCSPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59191,7 +59348,7 @@ function readUserDefinedCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UserDefinedCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59262,7 +59419,7 @@ function readUserDefinedCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UserDefinedCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59334,7 +59491,7 @@ function readUsesAffineCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesAffineCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59405,7 +59562,7 @@ function readUsesAxis(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesAxis {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59476,7 +59633,7 @@ function readUsesCartesianCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesCartesianCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59547,7 +59704,7 @@ function readUsesCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59658,7 +59815,7 @@ function readUsesEllipsoid(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesEllipsoid {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59729,7 +59886,7 @@ function readUsesEllipsoidalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesEllipsoidalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59800,7 +59957,7 @@ function readUsesEngineeringDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesEngineeringDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59871,7 +60028,7 @@ function readUsesGeodeticDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesGeodeticDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -59942,7 +60099,7 @@ function readUsesImageDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesImageDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60013,7 +60170,7 @@ function readUsesMethod(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesMethod {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60084,7 +60241,7 @@ function readUsesObliqueCartesianCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesObliqueCartesianCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60155,7 +60312,7 @@ function readUsesOperation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesOperation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60242,7 +60399,7 @@ function readUsesParameter(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesParameter {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60323,7 +60480,7 @@ function readUsesPrimeMeridian(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesPrimeMeridian {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60394,7 +60551,7 @@ function readUsesSingleOperation(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesSingleOperation {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60481,7 +60638,7 @@ function readUsesSphericalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesSphericalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60552,7 +60709,7 @@ function readUsesTemporalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesTemporalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60623,7 +60780,7 @@ function readUsesTemporalDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesTemporalDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60694,7 +60851,7 @@ function readUsesTimeCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesTimeCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60765,7 +60922,7 @@ function readUsesValue(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesValue {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60799,7 +60956,7 @@ function readUsesVerticalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesVerticalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60870,7 +61027,7 @@ function readUsesVerticalDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.UsesVerticalDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -60941,7 +61098,7 @@ function readUsing(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Using {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -61057,7 +61214,7 @@ function readValidTime(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValidTime {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -61149,7 +61306,7 @@ function readValue(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Value {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -61175,7 +61332,7 @@ function readValueArray(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueArray {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -61257,7 +61414,7 @@ function readValueArrayPropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueArrayPropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -61436,7 +61593,7 @@ function readValueArrayType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueArrayType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -61517,7 +61674,7 @@ function readValueComponent(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueComponent {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -61765,7 +61922,7 @@ function readValueComponents(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueComponents {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -61945,7 +62102,7 @@ function readValueList(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueList {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
@@ -61971,7 +62128,7 @@ function readValueOfParameter(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueOfParameter {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -62042,7 +62199,7 @@ function readValueProperty(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValueProperty {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -62290,7 +62447,7 @@ function readValuePropertyType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValuePropertyType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -62537,7 +62694,7 @@ function readValuesOfGroup(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.ValuesOfGroup {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -62608,7 +62765,7 @@ function readVector(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.Vector {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels"], true, options);
@@ -62651,7 +62808,7 @@ function readVectorType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VectorType {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels"], true, options);
@@ -62693,7 +62850,7 @@ function readVectorTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VectorTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["srsName", "srsDimension", "axisLabels", "uomLabels"], true, options);
@@ -62737,7 +62894,7 @@ function readVerticalCRS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalCRS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -62831,7 +62988,7 @@ function readVerticalCRSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalCRSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -62902,7 +63059,7 @@ function readVerticalCRSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalCRSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -62995,7 +63152,7 @@ function readVerticalCS(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalCS {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63068,7 +63225,7 @@ function readVerticalCSElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalCSElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63139,7 +63296,7 @@ function readVerticalCSRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalCSRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63210,7 +63367,7 @@ function readVerticalCSType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalCSType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63282,7 +63439,7 @@ function readVerticalDatum(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalDatum {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63368,7 +63525,7 @@ function readVerticalDatumElement(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalDatumElement {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63439,7 +63596,7 @@ function readVerticalDatumRef(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalDatumRef {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63510,7 +63667,7 @@ function readVerticalDatumType(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VerticalDatumType {
   const children = childElements(element, scope, options);
   if (options.onReport !== undefined) {
@@ -63595,7 +63752,7 @@ function readVolumeTypeTyped(
   element: XmlElement,
   path: string,
   scope: Scope,
-  options: XmlReadOptions,
+  options: Reading,
 ): $gml32.VolumeTypeTyped {
   if (options.onReport !== undefined) {
     reportUnread(element, childElements(element, scope, options), path, scope, [], ["uom"], true, options);
