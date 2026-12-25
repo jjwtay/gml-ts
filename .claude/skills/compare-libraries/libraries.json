@@ -23,6 +23,11 @@
     "wkt-to-gml": "Only writes GML, from WKT",
     "geojson-to-gml": "Only writes GML. A fork of geojson-to-gml-3.2.1",
     "geojson-to-gml-2": "Only writes GML 2",
-    "@geo-xml/wfs-t-2": "Only writes WFS transactions, with geojson-to-gml-3"
+    "@geo-xml/wfs-t-2": "Only writes WFS transactions, with geojson-to-gml-3",
+    "@wms-ts/feature-info": "Reads WMS GetFeatureInfo responses with @gml-ts/parser",
+    "cadkit-wasm": "Reads CAD files and CityGML only",
+    "jpgis-convert": "Reads the building outlines of Japanese JPGIS files only",
+    "geobabel-gml": "GML plugin of geobabel, from 2017, with no documentation. Not tried",
+    "gml2json": "From 2018, and its README does not say which GML it reads. Not tried"
   }
 }
