@@ -7,9 +7,10 @@ import type {
   ParseGmlVersionStreamOptions,
 } from "../types.js";
 import { readXml } from "./read/document.js";
+import { gml32Readers } from "./read/geometries-gml32.js";
 import { readParts } from "./read/split.js";
-import { gml32Support } from "./support-gml32.js";
 import { writeXml } from "./write/document.js";
+import { gml32Writers } from "./write/geometries-gml32.js";
 
 /**
  * Parses a document as GML 3.2.1, whatever version it is, and without the
@@ -29,7 +30,7 @@ export function parseGml(
   adapter: XmlAdapter,
   options?: ParseGmlVersionOptions,
 ): Gml32Document {
-  return { version: "3.2", ...readXml(adapter.parse(xml), gml32Support, options, true) };
+  return { version: "3.2", ...readXml(adapter.parse(xml), gml32Readers, options, true) };
 }
 
 /**
@@ -50,7 +51,7 @@ export function parseGmlStream(
 ): AsyncGenerator<Gml32Document, void, undefined> {
   return readParts(input, adapter, options, (document, part) => ({
     version: "3.2",
-    ...readXml(document, gml32Support, options, true, part),
+    ...readXml(document, gml32Readers, options, true, part),
   }));
 }
 
@@ -68,5 +69,5 @@ export function buildGml(
   adapter: XmlAdapter,
   options?: BuildGmlOptions,
 ): string {
-  return writeXml(document, gml32Support, adapter, options);
+  return writeXml(document, gml32Writers, adapter, options);
 }

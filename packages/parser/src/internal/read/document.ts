@@ -23,7 +23,7 @@ import {
 } from "../namespaces.js";
 import { defaultReadOptions, xmlReadOptions } from "../read-options.js";
 import { ServiceExceptionError } from "../service-exception.js";
-import { type Codec, geometryCodec, type VersionSupport } from "../support.js";
+import { forGeometry, type Reader, type VersionReaders } from "../support.js";
 import { attributesOf, type Located, locateChildren, locateRoot, textOf } from "./element.js";
 import {
   elementName,
@@ -39,7 +39,7 @@ import type { Scope } from "./scope.js";
 import { serviceExceptionsOf } from "./service-exception.js";
 
 interface Context<V extends GmlVersion> extends GeometryElements {
-  readonly support: VersionSupport<V>;
+  readonly support: VersionReaders<V>;
   readonly options: XmlReadOptions;
   /** Collects the prefixes of the names that were read. */
   readonly prefixes: Map<string, string>;
@@ -98,14 +98,14 @@ function identified<V extends GmlVersion>(located: Located, { aliases, support }
 
 /** Has a generated parser read an element. Its paths are made those of the whole document. */
 function readWith<T, V extends GmlVersion>(
-  codec: Codec<T>,
+  reader: Reader<T>,
   { element, scope, path }: Located,
   { aliases, options, onReport }: Context<V>,
 ): T {
   const whole = (inner: string): string => path + inner.replace(/^\/[^/]*/, "");
   const document: XmlDocument = [withScope(element, scope)];
   try {
-    return codec.parse(
+    return reader.parse(
       "",
       { parse: () => document, serialize: () => "" },
       {
@@ -148,7 +148,7 @@ function unlessInvalid<T, V extends GmlVersion>(
 /** Whether an element is a geometry, of GML or going by the option `geometryElements`. */
 function isGeometry<V extends GmlVersion>(located: Located, context: Context<V>): boolean {
   return located.namespace === context.support.namespace
-    ? geometryCodec(context.support, located.name) !== undefined
+    ? forGeometry(context.support, located.name) !== undefined
     : standsFor(located, context) !== undefined;
 }
 
@@ -159,19 +159,19 @@ function readGeometry<V extends GmlVersion>(
 ): Omit<GmlGeometryContent<V>, "kind"> {
   const { support, aliases } = context;
   const kind = standsFor(located, context);
-  const codec = geometryCodec(support, kind ?? located.name);
-  if (codec === undefined) {
+  const reader = forGeometry(support, kind ?? located.name);
+  if (reader === undefined) {
     throw new TypeError(`GML ${support.version} has no geometry "${kind ?? located.name}"`);
   }
   if (kind === undefined) {
-    return { geometry: readWith(codec, withGmlInside(located, context), context) };
+    return { geometry: readWith(reader, withGmlInside(located, context), context) };
   }
   const { geometry, added, isAdded } = takeApart(located, kind, context);
   const attributes = Object.entries(attributesOf(located, aliases)).filter(([name]) =>
     isAdded(name),
   );
   return {
-    geometry: readWith(codec, withGmlInside(geometry, context), context),
+    geometry: readWith(reader, withGmlInside(geometry, context), context),
     element: {
       ...named(located, context),
       ...others(Object.fromEntries(attributes)),
@@ -432,7 +432,7 @@ function readContent<V extends GmlVersion>(root: Located, context: Context<V>): 
  */
 export function readXml<V extends GmlVersion>(
   document: XmlDocument,
-  support: VersionSupport<V>,
+  support: VersionReaders<V>,
   options: ParseGmlVersionOptions = {},
   force = false,
   part?: Part,

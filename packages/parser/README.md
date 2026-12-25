@@ -130,6 +130,9 @@ Each has `parseGml` and `buildGml` for its version, and a `parseX` and `buildX`
 for every global element `X` of GML, such as `parsePoint` or
 `parseDictionary`.
 
+In every entry point, reading and writing are apart too: an application that uses only
+`parseGml` does not get the code of `buildGml` in its bundle.
+
 ## Files that are not valid GML
 
 By default small differences are forgiven: an undeclared `gml` prefix, `TRUE` for

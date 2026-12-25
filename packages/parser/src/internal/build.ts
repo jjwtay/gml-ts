@@ -1,9 +1,9 @@
 import type { XmlAdapter } from "@xmlez/adapter";
 
 import type { BuildGmlOptions, GmlDocument } from "../types.js";
-import { gml2Support } from "./support-gml2.js";
-import { gml31Support } from "./support-gml31.js";
-import { gml32Support } from "./support-gml32.js";
+import { gml2Writers } from "./write/geometries-gml2.js";
+import { gml31Writers } from "./write/geometries-gml31.js";
+import { gml32Writers } from "./write/geometries-gml32.js";
 import { writeXml } from "./write/document.js";
 
 /**
@@ -42,10 +42,10 @@ export function buildGml(
 ): string {
   switch (document.version) {
     case "2":
-      return writeXml(document, gml2Support, adapter, options);
+      return writeXml(document, gml2Writers, adapter, options);
     case "3.1":
-      return writeXml(document, gml31Support, adapter, options);
+      return writeXml(document, gml31Writers, adapter, options);
     case "3.2":
-      return writeXml(document, gml32Support, adapter, options);
+      return writeXml(document, gml32Writers, adapter, options);
   }
 }

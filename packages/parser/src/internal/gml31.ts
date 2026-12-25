@@ -7,9 +7,10 @@ import type {
   ParseGmlVersionStreamOptions,
 } from "../types.js";
 import { readXml } from "./read/document.js";
+import { gml31Readers } from "./read/geometries-gml31.js";
 import { readParts } from "./read/split.js";
-import { gml31Support } from "./support-gml31.js";
 import { writeXml } from "./write/document.js";
+import { gml31Writers } from "./write/geometries-gml31.js";
 
 /**
  * Parses a document as GML 3.1.1, whatever version it is, and without the
@@ -29,7 +30,7 @@ export function parseGml(
   adapter: XmlAdapter,
   options?: ParseGmlVersionOptions,
 ): Gml31Document {
-  return { version: "3.1", ...readXml(adapter.parse(xml), gml31Support, options, true) };
+  return { version: "3.1", ...readXml(adapter.parse(xml), gml31Readers, options, true) };
 }
 
 /**
@@ -50,7 +51,7 @@ export function parseGmlStream(
 ): AsyncGenerator<Gml31Document, void, undefined> {
   return readParts(input, adapter, options, (document, part) => ({
     version: "3.1",
-    ...readXml(document, gml31Support, options, true, part),
+    ...readXml(document, gml31Readers, options, true, part),
   }));
 }
 
@@ -68,5 +69,5 @@ export function buildGml(
   adapter: XmlAdapter,
   options?: BuildGmlOptions,
 ): string {
-  return writeXml(document, gml31Support, adapter, options);
+  return writeXml(document, gml31Writers, adapter, options);
 }
