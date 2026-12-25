@@ -1,5 +1,14 @@
 # @gml-ts/parser
 
+## 0.9.1
+
+### Patch Changes
+
+- 4e6e329: An application that only reads GML gets a smaller bundle: `parseGml` and `parseGmlStream` no longer bring the code for writing with them, nor `buildGml` that for reading. With gzip, `parseGml` for all versions is about 40% smaller. What is read and written, the errors, the options and the types stay the same.
+- @gml-ts/gml2@0.9.1
+  - @gml-ts/gml31@0.9.1
+  - @gml-ts/gml32@0.9.1
+
 ## 0.9.0
 
 ### Minor Changes
