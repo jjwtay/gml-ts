@@ -144,6 +144,41 @@ const document = parseGml(xml, fastXmlParserAdapter, {
 `onReport` also works without `errors`. It is told of everything in the document
 that is not in the result.
 
+## Large files
+
+`parseGml` needs the whole document in memory. `parseGmlStream` reads one of any size
+in parts while it arrives, from the `body` of a `fetch`, a stream of Node.js, or
+chunks of text or bytes:
+
+```ts
+import { toGeoJson } from "@gml-ts/geojson";
+import { parseGmlStream } from "@gml-ts/parser";
+
+const response = await fetch("https://example.com/roads.gml");
+for await (const document of parseGmlStream(response.body ?? [], fastXmlParserAdapter)) {
+  save(toGeoJson(document).features);
+}
+```
+
+Each document is the collection with some of its members, and works like one of
+`parseGml`. It takes the same options, and two of its own: `batchSize`, how many
+characters of members a document has (65,536), and `maxDocumentSize`, a limit
+for sources that you do not trust. The entry point of each version has it too.
+
+- **Before the first member:** what the collection has there, such as its
+  `boundedBy`, is in every document, and read again for each. What comes later is
+  in one document. A `numberReturned` is that of the whole collection.
+- **Late bounds:** the members before a `boundedBy` are given out without it, and so
+  without its `srsName`. `onReport` is told, with the reason `"lateBounds"`.
+- **Links** to a geometry in another document cannot be followed. `toGeoJson` treats
+  them as any link to a geometry that is not there.
+- **Version:** that of the first document. When a later one shows that it is
+  another, that is an error, and the option `version` settles it.
+- **Errors** come after the documents before them.
+- **What is not cut:** a member, and a source that is a feature or a geometry. When
+  the members are in an element of an application schema, such as
+  `cityObjectMember`, the first `batchSize` characters need one with a feature in it.
+
 ## Errors of a service
 
 A Web Feature Service that cannot answer sends a report of what went wrong, often

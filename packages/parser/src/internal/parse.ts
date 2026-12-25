@@ -4,14 +4,16 @@ import type { GmlDocument, GmlVersion, ParseGmlOptions } from "../types.js";
 import { GML_NAMESPACE } from "./namespaces.js";
 import { defaultReadOptions } from "./read-options.js";
 import { baseScope, readXml } from "./read/document.js";
-import { versionOf } from "./read/version.js";
+import type { Part } from "./read/part.js";
+import { findVersion, type VersionFound } from "./read/version.js";
 import { gml2Support } from "./support-gml2.js";
 import { gml31Support } from "./support-gml31.js";
 import { gml32Support } from "./support-gml32.js";
 
-function detected(document: XmlDocument, options: ParseGmlOptions): GmlVersion {
+/** The version of a document as {@link parseGml} reads it with `options`, and what told it. */
+export function detected(document: XmlDocument, options: ParseGmlOptions): VersionFound {
   const { namespaceAliases = {} } = options.read ?? defaultReadOptions;
-  return versionOf(document, baseScope(options, GML_NAMESPACE), namespaceAliases);
+  return findVersion(document, baseScope(options, GML_NAMESPACE), namespaceAliases);
 }
 
 /**
@@ -28,7 +30,7 @@ function detected(document: XmlDocument, options: ParseGmlOptions): GmlVersion {
  * @throws What the adapter throws when `xml` is not well-formed.
  */
 export function detectGmlVersion(xml: string, adapter: XmlAdapter): GmlVersion {
-  return detected(adapter.parse(xml), {});
+  return detected(adapter.parse(xml), {}).version;
 }
 
 /**
@@ -68,13 +70,24 @@ export function parseGml(
   options: ParseGmlOptions = {},
 ): GmlDocument {
   const document = adapter.parse(xml);
+  const { version = detected(document, options).version } = options;
+  return readAs(version, document, options);
+}
+
+/** Reads a document as `version`, which `options` has when the caller chose it. */
+export function readAs(
+  version: GmlVersion,
+  document: XmlDocument,
+  options: ParseGmlOptions,
+  part?: Part,
+): GmlDocument {
   const force = options.version !== undefined;
-  switch (options.version ?? detected(document, options)) {
+  switch (version) {
     case "2":
-      return { version: "2", ...readXml(document, gml2Support, options, force) };
+      return { version: "2", ...readXml(document, gml2Support, options, force, part) };
     case "3.1":
-      return { version: "3.1", ...readXml(document, gml31Support, options, force) };
+      return { version: "3.1", ...readXml(document, gml31Support, options, force, part) };
     case "3.2":
-      return { version: "3.2", ...readXml(document, gml32Support, options, force) };
+      return { version: "3.2", ...readXml(document, gml32Support, options, force, part) };
   }
 }

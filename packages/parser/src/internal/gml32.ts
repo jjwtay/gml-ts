@@ -1,7 +1,13 @@
-import type { XmlAdapter } from "@xmlez/adapter";
+import type { XmlAdapter, XmlInput } from "@xmlez/adapter";
 
-import type { BuildGmlOptions, Gml32Document, ParseGmlVersionOptions } from "../types.js";
+import type {
+  BuildGmlOptions,
+  Gml32Document,
+  ParseGmlVersionOptions,
+  ParseGmlVersionStreamOptions,
+} from "../types.js";
 import { readXml } from "./read/document.js";
+import { readParts } from "./read/split.js";
 import { gml32Support } from "./support-gml32.js";
 import { writeXml } from "./write/document.js";
 
@@ -24,6 +30,28 @@ export function parseGml(
   options?: ParseGmlVersionOptions,
 ): Gml32Document {
   return { version: "3.2", ...readXml(adapter.parse(xml), gml32Support, options, true) };
+}
+
+/**
+ * Reads a source that is too large for the memory in parts, as GML 3.2.1,
+ * whatever version it is, and without the code for the other versions. See
+ * `parseGmlStream` of `@gml-ts/parser` for what the documents have.
+ *
+ * @param input - The source: a stream, or chunks of text or bytes.
+ * @param adapter - Parses the XML, such as `fastXmlParserAdapter` from `@xmlez/adapter-fast-xml-parser`.
+ * @param options - How large the documents are, and how one that is not valid GML is read.
+ * @returns The documents, each made when it is asked for.
+ * @throws What `parseGml` throws, after the documents before it.
+ */
+export function parseGmlStream(
+  input: XmlInput,
+  adapter: XmlAdapter,
+  options: ParseGmlVersionStreamOptions = {},
+): AsyncGenerator<Gml32Document, void, undefined> {
+  return readParts(input, adapter, options, (document, part) => ({
+    version: "3.2",
+    ...readXml(document, gml32Support, options, true, part),
+  }));
 }
 
 /**

@@ -14,7 +14,7 @@ export {
 export type { CoordinatesText, Position } from "./internal/coordinates.js";
 export { featuresOf } from "./internal/features-of.js";
 export type { VisitedFeature } from "./internal/features-of.js";
-export { buildGml, parseGml } from "./internal/gml31.js";
+export { buildGml, parseGml, parseGmlStream } from "./internal/gml31.js";
 export { defaultReadOptions, strictReadOptions } from "./internal/read-options.js";
 export { ServiceExceptionError } from "./internal/service-exception.js";
 export type { ServiceException } from "./internal/service-exception.js";
@@ -23,7 +23,9 @@ export type { SrsName } from "./internal/srs-name.js";
 export type {
   BuildGmlOptions,
   Gml31Document,
+  GmlBatchOptions,
   GmlReadOptions,
   GmlReadReport,
   ParseGmlVersionOptions,
+  ParseGmlVersionStreamOptions,
 } from "./types.js";

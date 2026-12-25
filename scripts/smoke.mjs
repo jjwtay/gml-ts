@@ -6,14 +6,14 @@
  * This is JavaScript, since the oldest Node.js of the packages runs no TypeScript.
  */
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { createReadStream, readdirSync, readFileSync } from "node:fs";
 import process from "node:process";
 
 import { fromGeoJson, toGeoJson } from "@gml-ts/geojson";
 import * as types2 from "@gml-ts/gml2";
 import * as types31 from "@gml-ts/gml31";
 import * as types32 from "@gml-ts/gml32";
-import { buildGml, featuresOf, parseGml } from "@gml-ts/parser";
+import { buildGml, featuresOf, parseGml, parseGmlStream } from "@gml-ts/parser";
 import * as gml2 from "@gml-ts/parser/gml2";
 import * as gml31 from "@gml-ts/parser/gml31";
 import * as gml32 from "@gml-ts/parser/gml32";
@@ -35,7 +35,15 @@ for (const file of files) {
   const built = buildGml(document, adapter);
   assert.deepEqual(parseGml(built, adapter), document, file);
   assert.deepEqual(entryPoints[document.version].parseGml(built, adapter), document, file);
-  assert.ok([...featuresOf(document)].length > 0, `${file} has no features`);
+  const features = [...featuresOf(document)].map(({ feature }) => feature);
+  assert.ok(features.length > 0, `${file} has no features`);
+  const streamed = [];
+  for await (const part of parseGmlStream(createReadStream(new URL(file, FIXTURES)), adapter, {
+    batchSize: 1,
+  })) {
+    streamed.push(...[...featuresOf(part)].map(({ feature }) => feature));
+  }
+  assert.deepEqual(streamed, features, `${file} in parts`);
 }
 
 const geojson = {
