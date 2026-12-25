@@ -17,6 +17,12 @@
     "parse-gml-polygon": "Reads one polygon only. Not scored",
     "geography-markup-language": "Reads single geometries only. Tried by hand, not scored",
     "@permettezmoideconstruire/gml-to-geojson": "Reads single geometries only. Not scored",
-    "parser-gml": "Small converter. Not scored yet"
+    "parser-gml": "Small converter. Not scored yet",
+    "@gmljs/core": "Another GML: Graffiti Markup Language",
+    "@openbim/xplanung": "For XPlanGML, but reads and writes nothing yet (0.1.0)",
+    "wkt-to-gml": "Only writes GML, from WKT",
+    "geojson-to-gml": "Only writes GML. A fork of geojson-to-gml-3.2.1",
+    "geojson-to-gml-2": "Only writes GML 2",
+    "@geo-xml/wfs-t-2": "Only writes WFS transactions, with geojson-to-gml-3"
   }
 }

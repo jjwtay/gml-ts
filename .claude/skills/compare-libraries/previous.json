@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-24",
+  "date": "2026-12-25",
   "node": "v24.11.1",
   "ours": "published",
   "versions": {
@@ -10,8 +10,8 @@
     "@mesmon/gml2geojson": "0.0.9",
     "geojson-to-gml-3": "3.0.1",
     "@terrestris/ogc-schemas": "4.0.0",
-    "@gml-ts/parser": "0.3.0",
-    "@gml-ts/geojson": "0.3.0"
+    "@gml-ts/parser": "0.5.0",
+    "@gml-ts/geojson": "0.5.0"
   },
   "geometry": {
     "gml-ts": {
@@ -202,11 +202,11 @@
     }
   },
   "size": {
-    "gml-ts, all versions": 55937,
-    "gml-ts, GML 2": 19708,
-    "gml-ts, GML 3.1": 31110,
-    "gml-ts, GML 3.2": 30511,
-    "gml-ts, all versions, fast-xml-parser": 107218,
+    "gml-ts, all versions": 54722,
+    "gml-ts, GML 2": 19652,
+    "gml-ts, GML 3.1": 30368,
+    "gml-ts, GML 3.2": 30053,
+    "gml-ts, all versions, fast-xml-parser": 105983,
     "ol, GML 3.2": 21671,
     "ol, WFS": 25162,
     "loaders.gl": 81257,
@@ -220,35 +220,35 @@
       "megabytes": 7.6,
       "isComplete": true,
       "runs": 7,
-      "medianMs": 758,
-      "bestMs": 683,
-      "peakMb": 782
+      "medianMs": 774,
+      "bestMs": 710,
+      "peakMb": 765
     },
     "ol": {
       "tool": "ol",
       "megabytes": 7.6,
       "isComplete": true,
       "runs": 7,
-      "medianMs": 867,
-      "bestMs": 786,
-      "peakMb": 923
+      "medianMs": 1046,
+      "bestMs": 949,
+      "peakMb": 920
     },
     "loaders.gl": {
       "tool": "loaders.gl",
       "megabytes": 7.6,
       "isComplete": true,
       "runs": 7,
-      "medianMs": 879,
-      "bestMs": 844,
-      "peakMb": 520
+      "medianMs": 946,
+      "bestMs": 889,
+      "peakMb": 519
     },
     "s-gml": {
       "tool": "s-gml",
       "megabytes": 7.6,
       "isComplete": true,
       "runs": 7,
-      "medianMs": 254,
-      "bestMs": 242,
+      "medianMs": 257,
+      "bestMs": 239,
       "peakMb": 637
     }
   }
