@@ -1,5 +1,19 @@
 # @gml-ts/parser
 
+## 0.6.0
+
+### Minor Changes
+
+- 87e59b0: `onReport` is told of the `xsi:type` of an element with `xsi:nil="true"` in GML 3.2, which is not kept. The report has the reason `unknownAttribute`. What is read and written, the errors and the types stay the same.
+
+  All packages use `@xmlez/adapter` 0.16, so use the adapters of `@xmlez` in version 0.16 too. `@xmlez/adapter-fast-xml-parser` 0.16 reads a little faster.
+
+### Patch Changes
+
+- @gml-ts/gml2@0.6.0
+  - @gml-ts/gml31@0.6.0
+  - @gml-ts/gml32@0.6.0
+
 ## 0.5.0
 
 ### Minor Changes
