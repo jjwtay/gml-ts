@@ -1,5 +1,17 @@
 # @gml-ts/parser
 
+## 0.7.0
+
+### Minor Changes
+
+- 9c293a5: `parseGmlStream` reads a source that is too large for the memory in parts, while it arrives. Each part is a document with some of the members of the collection, for `featuresOf`, `toGeoJson` and `buildGml`. The entry points `/gml2`, `/gml31` and `/gml32` have one for their version. `parseGml` stays the same.
+
+### Patch Changes
+
+- @gml-ts/gml2@0.7.0
+  - @gml-ts/gml31@0.7.0
+  - @gml-ts/gml32@0.7.0
+
 ## 0.6.0
 
 ### Minor Changes

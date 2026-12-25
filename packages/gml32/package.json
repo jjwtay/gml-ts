@@ -1,6 +1,6 @@
 {
   "name": "@gml-ts/gml32",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "TypeScript types for OGC GML 3.2.1 (ISO 19136), generated from the schema.",
   "keywords": [
     "gml",
