@@ -1,5 +1,12 @@
 # @gml-ts/geojson
 
+## 0.9.1
+
+### Patch Changes
+
+- Updated dependencies [4e6e329]
+  - @gml-ts/parser@0.9.1
+
 ## 0.9.0
 
 ### Patch Changes
