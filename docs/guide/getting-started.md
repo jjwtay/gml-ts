@@ -18,6 +18,8 @@ const geojson = toGeoJson(document); // for web maps
 const again = buildGml(document, fastXmlParserAdapter);
 ```
 
+- In a web page or a web worker, `fastXmlParserAdapter` can fail with
+  `Buffer is not defined`. See [in browsers](/packages/parser#in-browsers).
 - The features are those of the document, whatever its schema. See
   [the document](/packages/parser#the-document) for what a property can be.
 - GeoJSON needs longitudes and latitudes. For files in another reference system
