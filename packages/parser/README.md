@@ -25,6 +25,11 @@ const again = buildGml(document, fastXmlParserAdapter);
 
 To get GeoJSON, give the document to [`@gml-ts/geojson`](../geojson).
 
+The adapters throw the `XmlParseError` of `@xmlez/adapter` for text that is not XML.
+If you stay on an older version of an adapter, install `@xmlez/adapter` in the
+same version too. Otherwise there can be two copies of it, and
+`error instanceof XmlParseError` is `false`.
+
 ### In browsers
 
 In a web page use `domParserAdapter` of `@xmlez/adapter-domparser`, which uses
