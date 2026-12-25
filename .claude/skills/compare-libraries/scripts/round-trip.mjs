@@ -149,7 +149,7 @@ const writers = {
     new GML32({ featureNS: APP, featureType: "Road", srsName }).writeFeatures(
       new GeoJSON().readFeatures(feature),
     ),
-  "geojson-to-gml-3": () => writeGeometry(polygon)({ srsName }),
+  "geojson-to-gml-3": () => writeGeometry(polygon, { srsName })(),
 };
 for (const [tool, write] of Object.entries(writers)) {
   try {
