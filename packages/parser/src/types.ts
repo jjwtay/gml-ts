@@ -229,6 +229,12 @@ export interface GmlReadReport {
    * - `"replacedElement"`: an element of `geometryElements` is in a geometry, and
    *   was read as that of GML. Its name is not in the result.
    *
+   * From `parseGmlStream` also:
+   *
+   * - `"lateBounds"`: the `boundedBy` of a collection comes after members that were
+   *   given out before it. Only the document that it is in has it, so the
+   *   geometries of the others lack the `srsName` that it may have.
+   *
    * With `errors: "report"` also:
    *
    * - `"invalid"`: it cannot be read, or misses something that it needs.
@@ -247,6 +253,7 @@ export interface GmlReadReport {
     | "invalid"
     | "tooMany"
     | "defaultUsed"
+    | "lateBounds"
     | (string & {});
   /** Where it is, such as `/FeatureCollection/featureMember[0]/Road/line/LineString/posList`. */
   readonly path: string;
@@ -319,6 +326,39 @@ export interface ParseGmlOptions extends ParseGmlVersionOptions {
    * The version to read the document as.
    *
    * @defaultValue The one that {@link detectGmlVersion} gives.
+   */
+  readonly version?: GmlVersion;
+}
+
+/** How large the documents of {@link parseGmlStream} are. */
+export interface GmlBatchOptions {
+  /**
+   * How many characters of new content a document has before the next one begins.
+   * One member is never cut, so a document can be longer.
+   *
+   * @defaultValue 65536
+   */
+  readonly batchSize?: number;
+  /**
+   * The most characters that one document can have, with what is repeated in it. A
+   * longer one is an `XmlParseError`. Set it for sources that you do not trust:
+   * one member can be as long as the source.
+   *
+   * @defaultValue No limit
+   */
+  readonly maxDocumentSize?: number;
+}
+
+/** Options of the `parseGmlStream` of the entry point of one version. */
+export interface ParseGmlVersionStreamOptions extends ParseGmlVersionOptions, GmlBatchOptions {}
+
+/** Options of {@link parseGmlStream}. */
+export interface ParseGmlStreamOptions extends ParseGmlOptions, GmlBatchOptions {
+  /**
+   * The version to read the source as.
+   *
+   * @defaultValue The one that {@link detectGmlVersion} gives for the first
+   * document. When a later one shows that it is another, that is an error.
    */
   readonly version?: GmlVersion;
 }

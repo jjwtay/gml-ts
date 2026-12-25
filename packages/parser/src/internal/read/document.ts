@@ -32,6 +32,8 @@ import {
   takeApart,
   withGmlInside,
 } from "./geometry-elements.js";
+import { isCollectionName, isMemberName, isOtherMemberName } from "./members.js";
+import type { Part } from "./part.js";
 import { standalone, withScope } from "./raw.js";
 import type { Scope } from "./scope.js";
 import { serviceExceptionsOf } from "./service-exception.js";
@@ -43,6 +45,8 @@ interface Context<V extends GmlVersion> extends GeometryElements {
   readonly prefixes: Map<string, string>;
   /** Whether an element is a feature, for those that were looked at. */
   readonly features: WeakMap<XmlElement, boolean>;
+  /** What the document goes on with, when it is not the first of its source. */
+  readonly part: Part | undefined;
 }
 
 /** The scope of a document that declares nothing. */
@@ -59,9 +63,6 @@ export function baseScope(options: ParseGmlVersionOptions, gml: string): Scope {
   );
 }
 
-/** Members of application schemas that take the place of `gml:featureMember`. */
-const OTHER_MEMBERS = new Set(["cityObjectMember", "featureMember", "hasMember", "member"]);
-
 const isBlank = (text: string): boolean => text.trim() === "";
 
 /** The name of an element as a part of the result, without its prefix. */
@@ -72,6 +73,11 @@ function named<V extends GmlVersion>(located: Located, context: Context<V>) {
     context.prefixes.set(prefix, namespace);
   }
   return { name, namespace };
+}
+
+/** The context to read an element in: what an earlier document had too was reported there. */
+function contextFor<V extends GmlVersion>({ element }: Located, context: Context<V>): Context<V> {
+  return context.part?.repeated.has(element) ? { ...context, onReport: () => {} } : context;
 }
 
 /** `attributes`, unless there are none. */
@@ -287,6 +293,32 @@ function isNil<V extends GmlVersion>(located: Located, { aliases }: Context<V>):
   return nil === "true" || nil === "1";
 }
 
+/**
+ * Reports bounds that come after members which an earlier document had. Those
+ * members, and the ones in later documents, were read without them.
+ */
+function reportLateBounds<V extends GmlVersion>(
+  parent: Located,
+  bounds: Located | undefined,
+  { part, onReport }: Context<V>,
+): void {
+  const continued = part?.continued.get(parent.element);
+  if (part === undefined || continued === undefined) {
+    return;
+  }
+  const isLate =
+    bounds === undefined ? continued.before.has("boundedBy") : !part.repeated.has(bounds.element);
+  const path = `${parent.path}/boundedBy`;
+  if (isLate && !part.lateBounds.has(path)) {
+    part.lateBounds.add(path);
+    onReport({
+      reason: "lateBounds",
+      path,
+      message: "the bounds come after members, and only the document that they are in has them",
+    });
+  }
+}
+
 /** Reads the children of a feature or collection: its bounds and its properties. */
 function readProperties<V extends GmlVersion>(
   parent: Located,
@@ -298,16 +330,19 @@ function readProperties<V extends GmlVersion>(
     onReport({ reason: "unknownText", path: parent.path, message: "unknown text" });
   }
   let boundedBy: GmlBoundedBy<V> | undefined;
+  let bounds: Located | undefined;
   const properties: GmlProperty<V>[] = [];
   for (const child of children) {
     if (boundedBy === undefined && isBounds(parent, child, context) && !isNil(child, context)) {
-      boundedBy = readBounds(child, context);
+      boundedBy = readBounds(child, contextFor(child, context));
       if (boundedBy !== undefined) {
+        bounds = child;
         continue;
       }
     }
-    properties.push(readProperty(child, context));
+    properties.push(readProperty(child, contextFor(child, context)));
   }
+  reportLateBounds(parent, bounds, context);
   return { ...(boundedBy === undefined ? {} : { boundedBy }), properties };
 }
 
@@ -322,16 +357,13 @@ function readFeature<V extends GmlVersion>(located: Located, context: Context<V>
 
 /** Whether `child` is an element that has members of its collection in it. */
 function isMember<V extends GmlVersion>(child: Located, context: Context<V>): boolean {
-  const { name, namespace } = child;
-  if (namespace === context.support.namespace) {
-    return name === "featureMember" || name === "featureMembers";
-  }
-  if (isWfs(namespace)) {
-    return name === "member";
+  const { namespace } = child;
+  if (namespace === context.support.namespace || isWfs(namespace)) {
+    return isMemberName(child, [context.support.namespace]);
   }
   const inside = locateChildren(child, context.aliases);
   return (
-    OTHER_MEMBERS.has(name) &&
+    isOtherMemberName(child) &&
     inside.length > 0 &&
     inside.every((element) => isFeature(element, context))
   );
@@ -340,7 +372,8 @@ function isMember<V extends GmlVersion>(child: Located, context: Context<V>): bo
 type Member<V extends GmlVersion> = GmlFeatureCollection<V>["members"][number];
 
 function readMembers<V extends GmlVersion>(wrapper: Located, context: Context<V>): Member<V>[] {
-  const inside = locateChildren(wrapper, context.aliases);
+  const continued = context.part?.continued.get(wrapper.element);
+  const inside = locateChildren(wrapper, context.aliases, continued);
   const attributes = attributesOf(wrapper, context.aliases);
   const hrefKey = `{${XLINK_NAMESPACE}}href`;
   const href = attributes[hrefKey];
@@ -348,7 +381,7 @@ function readMembers<V extends GmlVersion>(wrapper: Located, context: Context<V>
   for (const name of Object.keys(attributes)) {
     // The type of a link is always the same.
     const isKept = (isReference && name === hrefKey) || name === `{${XLINK_NAMESPACE}}type`;
-    if (!isKept) {
+    if (!isKept && continued === undefined) {
       const path = `${wrapper.path}/@${name.replace(/^\{.*\}/, "")}`;
       context.onReport({ reason: "unknownAttribute", path, name, message: "unknown attribute" });
     }
@@ -366,10 +399,11 @@ function readObject<V extends GmlVersion>(
   located: Located,
   context: Context<V>,
 ): GmlFeature<V> | GmlFeatureCollection<V> {
-  const children = locateChildren(located, context.aliases);
+  const continued = context.part?.continued.get(located.element);
+  const children = locateChildren(located, context.aliases, continued);
   const wrappers = children.filter((child) => isMember(child, context));
   const [wrapper] = wrappers;
-  if (wrapper === undefined && !located.name.endsWith("FeatureCollection")) {
+  if (wrapper === undefined && continued === undefined && !isCollectionName(located)) {
     return readFeature(located, context);
   }
   const rest = children.filter((child) => !wrappers.includes(child));
@@ -393,13 +427,15 @@ function readContent<V extends GmlVersion>(root: Located, context: Context<V>): 
 
 /**
  * Reads a document as the version of `support`. With `force` the namespaces of
- * the other versions are read as that of this one.
+ * the other versions are read as that of this one. A document that goes on from
+ * another one has a `part`.
  */
 export function readXml<V extends GmlVersion>(
   document: XmlDocument,
   support: VersionSupport<V>,
   options: ParseGmlVersionOptions = {},
   force = false,
+  part?: Part,
 ): GmlDocumentContent<V> {
   if (options.errors === "report" && options.onReport === undefined) {
     throw new TypeError('errors: "report" needs the option onReport');
@@ -421,6 +457,7 @@ export function readXml<V extends GmlVersion>(
     onReport: options.onReport ?? (() => {}),
     prefixes: new Map(),
     features: new WeakMap(),
+    part,
   };
   const root = locateRoot(document[0], baseScope(options, support.namespace), aliases);
   const exceptions =

@@ -37,6 +37,9 @@ const again = buildGml(document, fastXmlParserAdapter);
 Files that are not quite valid GML are read too; see
 [`@gml-ts/parser`](packages/parser#files-that-are-not-valid-gml).
 
+Files that are too large for the memory can be read in parts, with
+[`parseGmlStream`](packages/parser#large-files).
+
 ## How it is put together
 
 - `schemas/` holds unmodified copies of the OGC's XML Schemas, laid out by their

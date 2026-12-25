@@ -26,5 +26,7 @@ const again = buildGml(document, fastXmlParserAdapter);
   see [coordinates](/packages/geojson#coordinates).
 - For a file that does not parse see
   [files that are not valid GML](/packages/parser#files-that-are-not-valid-gml).
+- A file that is too large for the memory can be read in parts; see
+  [large files](/packages/parser#large-files).
 - When a Web Feature Service answers with an error, `parseGml` throws it; see
   [errors of a service](/packages/parser#errors-of-a-service).
