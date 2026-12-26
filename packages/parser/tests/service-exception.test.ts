@@ -82,6 +82,19 @@ describe("parseGml with the error report of a service", () => {
     expect(error.message).toBe("the service reports an error: A: one, two three; B");
   });
 
+  it("has the text of an exception that is not in an element for it", () => {
+    // As https://data.geopf.fr/wmts writes it, which also leaves out the version.
+    const error = errorOf(
+      `<ExceptionReport xmlns="${OWS}"><Exception exceptionCode="InvalidParameterValue" >Layer NOPE unknown</Exception></ExceptionReport>`,
+    );
+    expect(error.exceptions).toEqual([
+      { code: "InvalidParameterValue", texts: ["Layer NOPE unknown"] },
+    ]);
+    expect(error.message).toBe(
+      "the service reports an error: InvalidParameterValue: Layer NOPE unknown",
+    );
+  });
+
   it("throws for a report without exceptions", () => {
     const error = errorOf(report(""));
     expect(error.exceptions).toEqual([]);

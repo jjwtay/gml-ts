@@ -36,9 +36,16 @@ export function serviceExceptionsOf(
   const named = (parent: Located, child: string): Located[] =>
     locateChildren(parent, aliases).filter((located) => located.name === child);
   if (name === "ExceptionReport" && isOws(namespace)) {
-    return named(root, "Exception").map((exception) =>
-      exceptionOf(exception, "exceptionCode", named(exception, "ExceptionText"), aliases),
-    );
+    return named(root, "Exception").map((exception) => {
+      const texts = named(exception, "ExceptionText");
+      // Some services write the text right in the exception.
+      return exceptionOf(
+        exception,
+        "exceptionCode",
+        texts.length > 0 ? texts : [exception],
+        aliases,
+      );
+    });
   }
   // Of WFS 1.0. Some services leave out the namespace.
   if (name === "ServiceExceptionReport" && (namespace === OGC_NAMESPACE || namespace === "")) {
