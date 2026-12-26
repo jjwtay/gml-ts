@@ -1,6 +1,6 @@
 {
   "name": "@gml-ts/parser",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Parse and build GML 2.1.2, 3.1.1 and 3.2.1 as typed objects.",
   "keywords": [
     "builder",
@@ -56,9 +56,9 @@
     "postpack": "node ../../scripts/source-condition.ts restore"
   },
   "dependencies": {
-    "@gml-ts/gml2": "0.9.1",
-    "@gml-ts/gml31": "0.9.1",
-    "@gml-ts/gml32": "0.9.1",
+    "@gml-ts/gml2": "0.9.2",
+    "@gml-ts/gml31": "0.9.2",
+    "@gml-ts/gml32": "0.9.2",
     "@xmlez/adapter": ">=0.18.0 <1.0.0"
   },
   "engines": {

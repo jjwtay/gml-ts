@@ -1,5 +1,14 @@
 # @gml-ts/parser
 
+## 0.9.2
+
+### Patch Changes
+
+- b03edfe: `ServiceExceptionError` has the text of an exception that a service writes right in `<ows:Exception>`, without an `<ows:ExceptionText>`. It was lost before.
+- @gml-ts/gml2@0.9.2
+  - @gml-ts/gml31@0.9.2
+  - @gml-ts/gml32@0.9.2
+
 ## 0.9.1
 
 ### Patch Changes

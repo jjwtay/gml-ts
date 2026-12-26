@@ -1,6 +1,6 @@
 {
   "name": "@gml-ts/geojson",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Converts GML 2.1.2, 3.1.1 and 3.2.1 documents of @gml-ts/parser to GeoJSON and back.",
   "keywords": [
     "converter",
@@ -44,7 +44,7 @@
     "@xmlez/adapter": ">=0.17.0 <1.0.0"
   },
   "peerDependencies": {
-    "@gml-ts/parser": "^0.9.1"
+    "@gml-ts/parser": "^0.9.2"
   },
   "engines": {
     "node": ">=20"
