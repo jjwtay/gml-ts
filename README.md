@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/public/logo-wordmark-dark.svg">
+  <img src="docs/public/logo-wordmark.svg" alt="gml-ts logo: a letter G drawn as an open hexagonal ring around a point" height="96">
+</picture>
+
 # gml-ts
 
 Typed GML for TypeScript: types generated from the GML schemas, a parser and

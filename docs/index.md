@@ -5,6 +5,9 @@ hero:
   name: gml-ts
   text: Typed GML for TypeScript
   tagline: Types generated from the GML schemas, a parser for features of any schema, and GeoJSON both ways.
+  image:
+    src: /logo.svg
+    alt: A letter G drawn as an open hexagonal ring around a point
   actions:
     - theme: brand
       text: Get started
