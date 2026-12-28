@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">gml-ts: a letter G drawn as an open hexagonal ring around a point</title>
+  <path d="M174 48.3H82L36 128l46 79.7h92L220 128h-92" fill="none" stroke="#2f7de1" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="128" cy="128" r="27" fill="#ff5f45" />
+</svg>
