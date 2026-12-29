@@ -28,6 +28,8 @@
     "cadkit-wasm": "Reads CAD files and CityGML only",
     "jpgis-convert": "Reads the building outlines of Japanese JPGIS files only",
     "geobabel-gml": "GML plugin of geobabel, from 2017, with no documentation. Not tried",
-    "gml2json": "From 2018, and its README does not say which GML it reads. Not tried"
+    "gml2json": "From 2018, and its README does not say which GML it reads. Not tried",
+    "elan-parser": "Reads the files of ELAN NRW, a German farming application, only",
+    "jpgis-parser": "Reads the Japanese base map files (JPGIS) only"
   }
 }
