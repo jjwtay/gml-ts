@@ -1,9 +1,7 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/public/logo-wordmark-dark.svg">
-  <img src="docs/public/logo-wordmark.svg" alt="gml-ts logo: a letter G drawn as an open hexagonal ring around a point" height="96">
-</picture>
-
-# gml-ts
+<h1 align="center">
+  <!-- One image with its own background: a <picture> follows the color scheme of the system, which can differ from the theme of GitHub. -->
+  <img src="docs/public/logo-banner.svg" alt="gml-ts" height="120">
+</h1>
 
 Typed GML for TypeScript: types generated from the GML schemas, a parser and
 builder for features of any application schema, and GeoJSON both ways. A sibling
