@@ -10,13 +10,20 @@ const base = process.env["DOCS_BASE"] ?? "/gml-ts/";
 /** Every package with a page under `packages/`, and in the API reference. */
 const PACKAGES = API_PACKAGES.map((entry) => entry.slug);
 
+/** The published site. Link previews need the absolute URL of their image. */
+const SITE = "https://jjwtay.github.io/gml-ts/";
+
 export default defineConfig({
   title: "gml-ts",
   titleTemplate: ":title · gml-ts",
   description:
     "Typed GML for TypeScript: types generated from the GML schemas, and parsers and builders for each version.",
   base,
-  head: [["link", { rel: "icon", type: "image/svg+xml", href: `${base}logo.svg` }]],
+  head: [
+    ["link", { rel: "icon", type: "image/svg+xml", href: `${base}logo.svg` }],
+    ["meta", { property: "og:image", content: `${SITE}social.png` }],
+    ["meta", { name: "twitter:card", content: "summary_large_image" }],
+  ],
   cleanUrls: true,
   lastUpdated: true,
   srcExclude: ["scripts/**", "tests/**", "README.md"],
@@ -41,7 +48,9 @@ export default defineConfig({
     },
   },
   themeConfig: {
-    logo: "/logo.svg",
+    // Switched by the theme of the site itself, not that of the system.
+    logo: { light: "/logo-wordmark.svg", dark: "/logo-wordmark-dark.svg", alt: "gml-ts" },
+    siteTitle: false,
     nav,
     sidebar,
     outline: { level: [2, 3] },
