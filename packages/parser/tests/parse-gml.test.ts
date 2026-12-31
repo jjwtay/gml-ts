@@ -24,6 +24,11 @@ function reported(xml: string, errors: "throw" | "report" = "report") {
 const road = (content: string, attributes = "") =>
   `<app:Road xmlns:app="${APP}" xmlns:gml="${GML32}" ${attributes}>${content}</app:Road>`;
 
+const line = (positions: string) =>
+  road(`<app:line><gml:LineString gml:id="l">${positions}</gml:LineString></app:line>`);
+const pointProperty = (position: string) =>
+  `<gml:pointProperty><gml:Point gml:id="p"><gml:pos>${position}</gml:pos></gml:Point></gml:pointProperty>`;
+
 /** What a road has when `content` is in a property of it. */
 const inside = (content: string) => {
   const { content: read } = parseGml(road(`<app:part>${content}</app:part>`), adapter);
@@ -162,6 +167,14 @@ describe("parseGml", () => {
     const xml = road("<app:at><gml:Point><gml:pos>1 x</gml:pos></gml:Point></app:at>");
     expect(() => parseGml(xml, adapter)).toThrow(XmlDataError);
     expect(() => parseGml(xml, adapter)).toThrow(/\/Road\/at\/Point\/pos/);
+  });
+
+  it("counts only the elements with the same name in a path", () => {
+    const pos = "<gml:pos>1 2</gml:pos>";
+    const few = reported(line(pos + pos + pointProperty("x")));
+    expect(few.reports[0]?.path).toBe("/Road/line/LineString/pointProperty[0]/Point/pos");
+    const many = reported(line(pos.repeat(9) + pointProperty("1 2") + pos + pointProperty("x")));
+    expect(many.reports[0]?.path).toBe("/Road/line/LineString/pointProperty[1]/Point/pos");
   });
 
   it("goes on after an error with errors: report", () => {

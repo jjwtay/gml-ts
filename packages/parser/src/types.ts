@@ -255,7 +255,10 @@ export interface GmlReadReport {
     | "defaultUsed"
     | "lateBounds"
     | (string & {});
-  /** Where it is, such as `/FeatureCollection/featureMember[0]/Road/line/LineString/posList`. */
+  /**
+   * Where it is, such as `/FeatureCollection/featureMember[0]/Road/line/LineString/posList`.
+   * An index counts the elements with the same name, from 0.
+   */
   readonly path: string;
   /** The name of the element or attribute, as `{namespace}name`. Text has none. */
   readonly name?: string;
